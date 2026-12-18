@@ -3,10 +3,17 @@ Description=NDI Monitor
 After=network-online.target
 
 [Service]
-User=ndi
-SupplementaryGroups=video
+User=root
 Environment=SDL_VIDEODRIVER=KMSDRM
 ExecStart=/opt/ndi_monitor/bin/ndi_monitor
+# Realtime round-robin scheduling for every thread (display, NDI and decoders).
+# Moderate priority leaves kernel threads and higher-priority tasks room to run.
+CPUSchedulingPolicy=rr
+CPUSchedulingPriority=50
+LimitRTPRIO=99
+LimitMEMLOCK=infinity
+IOSchedulingClass=realtime
+IOSchedulingPriority=4
 Restart=always
 RestartSec=5
 

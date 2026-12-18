@@ -133,16 +133,11 @@ Settings are stored in `/opt/ndi_monitor/settings.json`. On first startup, an ex
 
 ## Install service file for starting ndi_monitor on boot
 
-By default this service runs as the `ndi` user with supplementary `video` group access to DRM devices. Create that user or customize it before installing. The service must be able to replace its settings file atomically. If the `ndi` user did not exist when running the installer, configure permissions after creating it:
+The service runs as `root` with realtime round-robin CPU scheduling at priority 50 (`CPUSchedulingPolicy=rr`, `CPUSchedulingPriority=50`) and realtime I/O priority, so display, NDI and decoder threads are not delayed by ordinary processes. `LimitRTPRIO=99` and `LimitMEMLOCK=infinity` permit realtime priorities and locked memory. The kernel's realtime throttling (`/proc/sys/kernel/sched_rt_runtime_us`, 95% by default) still reserves CPU time for other tasks such as SSH; do not disable it. The installer makes `/opt/ndi_monitor` and `settings.json` root-owned, with the settings file readable only by root.
 
-```
-sudo chgrp "$(id -gn ndi)" /opt/ndi_monitor
-sudo chmod 1775 /opt/ndi_monitor
-sudo chown ndi /opt/ndi_monitor/settings.json
-sudo chmod 600 /opt/ndi_monitor/settings.json
-```
+If the service fails to start with `Failed to set up CPU scheduling: Operation not permitted`, the kernel was built with `CONFIG_RT_GROUP_SCHED` and gives services no realtime budget; remove the `CPUScheduling*` lines or grant the service's cgroup realtime runtime. Check the active policy with `chrt -p "$(pidof ndi_monitor)"`.
 
-The sticky bit prevents the service user from replacing the root-owned installation directories. For a customized service user, substitute that user and its primary group. Run manual instances as the same user, or restore ownership after running as another user. The service selects SDL's KMSDRM driver; depending on the system, it may also need access to an available dedicated TTY.
+Because the service runs as root, a compromise of the unauthenticated web interface has full control of the device; keep it on a trusted network. The service selects SDL's KMSDRM driver; depending on the system, it may also need access to an available dedicated TTY.
 
 ```
 sudo nano ./ndi_monitor.service
