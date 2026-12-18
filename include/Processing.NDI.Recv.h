@@ -8,7 +8,7 @@
 //
 //***********************************************************************************************************
 //
-// Copyright (C) 2023-2024 Vizrt NDI AB. All rights reserved.
+// Copyright (C) 2023-2026 Vizrt NDI AB. All rights reserved.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 // associated documentation files(the "Software"), to deal in the Software without restriction, including
@@ -33,10 +33,12 @@ struct NDIlib_recv_instance_type;
 typedef struct NDIlib_recv_instance_type* NDIlib_recv_instance_t;
 
 typedef enum NDIlib_recv_bandwidth_e {
-	NDIlib_recv_bandwidth_metadata_only = -10, // Receive metadata.
-	NDIlib_recv_bandwidth_audio_only = 10,     // Receive metadata, audio.
-	NDIlib_recv_bandwidth_lowest = 0,          // Receive metadata, audio, video at a lower bandwidth and resolution.
-	NDIlib_recv_bandwidth_highest = 100,       // Receive metadata, audio, video at full resolution.
+	NDIlib_recv_bandwidth_metadata_only = -10,      // Receive metadata.
+	NDIlib_recv_bandwidth_audio_only = 10,          // Receive metadata, audio.
+	NDIlib_recv_bandwidth_lowest = 0,               // Receive metadata, audio, video at a lower bandwidth and resolution.
+	NDIlib_recv_bandwidth_highest = 100,            // Receive metadata, audio, video at full bandwidth and resolution.
+	NDIlib_recv_bandwidth_video_only_lowest = 1,    // Receive metadata, video at a lower bandwidth and resolution.
+	NDIlib_recv_bandwidth_video_only_highest = 101, // Receive metadata, video at full bandwidth and resolution.
 
 	// Make sure this is a 32-bit enumeration.
 	NDIlib_recv_bandwidth_max = 0x7fffffff
@@ -51,7 +53,7 @@ typedef enum NDIlib_recv_color_format_e {
 	// When there is an alpha channel, this mode delivers BGRA.
 	NDIlib_recv_color_format_UYVY_BGRA = 1,
 
-	// When there is no alpha channel, this mode delivers BGRX.
+	// When there is no alpha channel, this mode delivers RGBX.
 	// When there is an alpha channel, this mode delivers RGBA.
 	NDIlib_recv_color_format_RGBX_RGBA = 2,
 
@@ -83,6 +85,22 @@ typedef enum NDIlib_recv_color_format_e {
 	//      No alpha channel : P216, or UYVY
 	//      Alpha channel    : PA16 or UYVA
 	NDIlib_recv_color_format_best = 101,
+
+	// This format will try to provide the video in the format that is the closest to native for the incoming
+	// codec yielding the highest quality. Specifically, this allows for receiving on 16bpp color from many
+	// sources and also allows for 4:4:4 color formats to be delivered in their native format.
+	//
+	// When using this format, you should consider than allow_video_fields is true, and individual fields
+	// will always be delivered.
+	//
+	// For most video sources on most platforms, this will follow the following conventions
+	//   If the source video is a 4:4:4,
+	//      No alpha channel : NA4G (16-bit) or NA48 (8-bit) -- both YUV planar formats
+	//      Alpha channel    : NB4G (16-bit) or NB48 (8-bit) -- both YUVA planar formats
+	//   Otherwise,
+	//      No alpha channel : P216 or UYVY
+	//      Alpha channel    : PA16 or UYVA
+	NDIlib_recv_color_format_best_444 = 102,
 
 	// Legacy definitions for backwards compatibility.
 	NDIlib_recv_color_format_e_BGRX_BGRA = NDIlib_recv_color_format_BGRX_BGRA,
@@ -285,3 +303,33 @@ int NDIlib_recv_get_no_connections(NDIlib_recv_instance_t p_instance);
 // when the NDILib_recv_capture* call would return NDIlib_frame_type_status_change.
 PROCESSINGNDILIB_API
 const char* NDIlib_recv_get_web_control(NDIlib_recv_instance_t p_instance);
+
+// Retrieve the name of the current NDI source that the NDI receiver is connected to. This will return false
+// if there has been no change in the source information since the last call. If p_source_name is NULL, then
+// the name of the current NDI source will not be returned. If p_source_name is not NULL, then the name of
+// the current source will be returned, however, the returned value can be NULL if the NDI receiver is
+// currently not connected to a source. If the returned pointer is not NULL, then you should call
+// NDIlib_recv_free_string to free the string that is returned by this function. A timeout value can be given
+// to wait until a change occurs. If waiting is not desired, then use a timeout of 0.
+PROCESSINGNDILIB_API
+bool NDIlib_recv_get_source_name(NDIlib_recv_instance_t p_instance, const char** p_source_name, uint32_t timeout_in_ms NDILIB_CPP_DEFAULT_VALUE(0));
+
+// Set a fixed delay for video frames when arriving from the network. This can be useful to help smooth out
+// network jitter. The delay is specified in milliseconds. A value of 0 indicates no delay. The default value
+// is 0.
+PROCESSINGNDILIB_API
+bool NDIlib_recv_set_video_delay(NDIlib_recv_instance_t p_instance, int delay_in_ms);
+
+// Get the current fixed delay for video frames when arriving from the network.
+PROCESSINGNDILIB_API
+int NDIlib_recv_get_video_delay(NDIlib_recv_instance_t p_instance);
+
+// Set a fixed delay for audio frames when arriving from the network. This can be useful to help smooth out
+// network jitter. The delay is specified in milliseconds. A value of 0 indicates no delay. The default value
+// is 0.
+PROCESSINGNDILIB_API
+bool NDIlib_recv_set_audio_delay(NDIlib_recv_instance_t p_instance, int delay_in_ms);
+
+// Get the current fixed delay for audio frames when arriving from the network.
+PROCESSINGNDILIB_API
+int NDIlib_recv_get_audio_delay(NDIlib_recv_instance_t p_instance);

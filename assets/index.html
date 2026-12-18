@@ -1,144 +1,237 @@
 <!DOCTYPE html>
+<html lang="en">
 <head>
- <meta name="viewport" content="width=device-width, initial-scale=1">
- <meta name="theme-color" content="rgb(0,0,255)"/>
- <title>Sources - NDI Monitor</title>
- <link rel="stylesheet" type="text/css" media="all" href="main.css">
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1020">
+  <title>NDI Monitor</title>
+  <link rel="stylesheet" href="main.css">
 </head>
-<body onload="showPage()" style="margin:0;background:white">
-<div id="loader"></div>
-<div class="templateContainer">
- <div class="navbarTopContainer">
-  <div class="leftContainer">
-   <div class="navbarTopBrand">NDI Sources</div>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="#sources"><span class="brand-mark">N</span><span>NDI <strong>Monitor</strong><small>RECEIVER CONTROL</small></span></a>
+      <div id="connection" class="connection"><span class="status-dot"></span><span id="connection-text">Connecting</span></div>
+    </header>
+    <div class="layout">
+      <aside class="sidebar">
+        <p class="nav-label">WORKSPACE</p>
+        <nav aria-label="Main navigation">
+          <a class="nav-link" data-page="sources" href="#sources"><span aria-hidden="true">&#9638;</span> Sources</a>
+          <a class="nav-link" data-page="settings" href="#settings"><span aria-hidden="true">&#9881;</span> Settings</a>
+        </nav>
+        <div class="sidebar-note"><span class="status-dot"></span><div><strong>Local receiver</strong><p>Manage your NDI output from this device.</p></div></div>
+      </aside>
+      <main class="content">
+        <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+        <section id="sources-page">
+          <div class="page-heading">
+            <div><p class="eyebrow">YOUR WORKSPACE</p><h1>Sources</h1><p class="subtitle">Discover and monitor NDI streams on your network.</p></div>
+            <button class="button button-secondary" id="refresh" type="button"><span aria-hidden="true">&#8635;</span> Refresh sources</button>
+          </div>
+          <section class="panel current-panel" aria-labelledby="current-title">
+            <div class="section-heading"><div><p class="eyebrow">OUTPUT</p><h2 id="current-title">Currently monitoring</h2></div><span class="pill" id="monitor-status">Idle</span></div>
+            <div id="playingContainer" class="current-content"><p class="empty-text">Waiting for connection...</p></div>
+          </section>
+          <div class="section-heading source-heading"><div><p class="eyebrow">NETWORK</p><h2>Available sources <span class="count" id="source-count">0</span></h2><p class="section-description">Select a source to send it to your display.</p></div><span class="live-label"><span class="status-dot"></span> Auto-discovery</span></div>
+          <div id="sourceContainer" class="source-grid"><div class="empty-state">Waiting for connection...</div></div>
+        </section>
+        <section id="settings-page" hidden>
+          <div class="page-heading"><div><p class="eyebrow">CONFIGURATION</p><h1>Settings</h1><p class="subtitle">Configure this receiver and its startup behavior.</p></div></div>
+          <div class="settings-grid">
+            <form id="settings-form" class="panel settings-panel">
+              <p class="eyebrow">IDENTITY</p><h2>Receiver ID</h2>
+              <p class="section-description">The name this receiver identifies itself with on the NDI network. Changes apply the next time a source starts.</p>
+              <label for="receiver-id">Receiver ID</label>
+              <input id="receiver-id" name="receiver_id" maxlength="255" required autocomplete="off">
+              <p class="field-help">Initially generated from this device's machine name.</p>
+              <button class="button button-primary" type="submit">Save receiver ID</button>
+            </form>
+            <div class="panel settings-panel">
+              <p class="eyebrow">STARTUP</p><h2>Saved source</h2>
+              <p class="section-description">A saved source is restored when the service starts, even if it appears on the network later.</p>
+              <div class="saved-source"><span class="saved-icon" aria-hidden="true">&#9655;</span><div><small>SAVED FOR STARTUP</small><strong id="saved-source">None</strong></div></div>
+              <button class="button button-secondary" id="clear-saved" type="button">Clear saved source</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
   </div>
-  <div class="rightContainer">
-    <div id="edit" class="header-link" onclick="refresh_sources()">Refresh</div>
-  </div>
- </div>
- 
- <div class="totalAppContainer">
-  <nav class="navbar left leftnav border-right">
-   <div class="navbar-header">Monitored Streams</div> 
-    <div id="playingContainer">
-     
-    </div> 
-  </nav>
-  <div id="appContainer" class="appContainer">
-   <div id="sourceContainer" class="info-container">
+  <script>
+    let websocket;
+    let refreshTimer;
+    let currentSource = null;
+    let savedSource = "";
+    let pendingSettings = "";
+    const byId = id => document.getElementById(id);
 
-   </div> 
-  </div>
- </div>
-</div>
-
-<script type="text/javascript">
- function showPage() {
-  document.getElementById("loader").style.display = "none";
- }
-</script>
-
-<script>
-  var gateway = `ws://${window.location.hostname}/ws`;
-  var websocket;
-  window.addEventListener('load', onLoad);
-  function initWebSocket() {
-    console.log('Trying to open a WebSocket connection...');
-    websocket = new WebSocket(gateway);
-    websocket.onopen    = onOpen;
-    websocket.onclose   = onClose;
-    websocket.onmessage = onMessage;
-  }
-  function onOpen(event) {
-    console.log('Connection opened');
-    var render_object = {prefix: "refresh", action: "refresh"};
-    var render_json = JSON.stringify(render_object);
-    console.log(render_json);
-    websocket.send(render_json);
-    setInterval(refresh_sources, 3000); //update sources every 3 seconds
-  }
-  function onClose(event) {
-    console.log('Connection closed');
-    setTimeout(initWebSocket, 2000);
-  }
-
-  function onMessage(event) {
-    console.log(event.data); 
-    var json_object = JSON.parse(event.data);
-    console.log(json_object);
-    var prefix = json_object.prefix;
-    var action = json_object.action;
-    if(prefix == "error"){
-     alert(json_object.message);
-     return;
+    function showNotice(message, error = false) {
+      const notice = byId("notice");
+      notice.textContent = message;
+      notice.className = error ? "notice error" : "notice";
+      notice.hidden = false;
     }
-    if((prefix == "discover_source")&&(action == "display")){
-     var source_list = json_object.source_list; //get NDI source list
-     var source_html = "";
-     for(id in source_list){
-      console.log(source_list[id]);
-      var source_name = source_list[id].name;
-      var source_url = source_list[id].url;
-      source_html += "<div class='d-box'><h2 class='header'>" + source_name + "</h2><h4 class='header'>" + source_url + "</h4><div class='d-box-container'><button class='button-primary' onclick='connect_source(\""+id+"\")''>Monitor</button></div></div>";
-      console.log(source_html);
-     }
-     if(source_html != ""){
-      document.getElementById("sourceContainer").innerHTML = source_html; 
-     }else{
-      document.getElementById("sourceContainer").innerHTML = "<div class='d-box'><h2 class='header'>No NDI sources found</h2></div>";
-     }
+
+    function send(message) {
+      if (!websocket || websocket.readyState !== WebSocket.OPEN) {
+        showNotice("Not connected to the receiver. Please try again.", true);
+        return false;
+      }
+      websocket.send(JSON.stringify(message));
+      return true;
     }
-    if((prefix == "playing_source")&&(action == "display")){
-     var source_list = json_object.source_list; //get NDI source list
-     var source_html = "";
-     for(id in source_list){
-      console.log(source_list[id]);
-      var source_name = source_list[id].name;
-      source_html += "<div class='d-box'><h2 class='header'>" + source_name + "</h2><div class='d-box-container'><button class='button-primary' onclick='disconnect_source(\""+id+"\")''>Stop</button></div></div>";
-      console.log(source_html);
-     }
-     if(source_html != ""){
-      document.getElementById("playingContainer").innerHTML = source_html; 
-     }else{
-      document.getElementById("playingContainer").innerHTML = "<div class='d-box'><h2 class='header'>Not monitoring any sources</h2></div>";
-     }
+
+    function refreshSources() {
+      send({prefix: "refresh", action: "refresh"});
     }
-  }
-  function onLoad(event) {
-    initWebSocket();
-  }
 
-  function refresh_sources(){
-    var render_object = {prefix: "refresh", action: "refresh"};
-    var render_json = JSON.stringify(render_object);
-    websocket.send(render_json);
-  }
+    function connect() {
+      const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+      websocket = new WebSocket(`${scheme}//${location.host}/ws`);
+      websocket.onopen = () => {
+        byId("connection").classList.add("connected");
+        byId("connection-text").textContent = "Connected";
+        refreshSources();
+        send({prefix: "get_settings", action: "get"});
+        clearInterval(refreshTimer);
+        refreshTimer = setInterval(refreshSources, 3000);
+      };
+      websocket.onclose = () => {
+        clearInterval(refreshTimer);
+        pendingSettings = "";
+        byId("connection").classList.remove("connected");
+        byId("connection-text").textContent = "Reconnecting";
+        setTimeout(connect, 2000);
+      };
+      websocket.onmessage = event => {
+        let message;
+        try { message = JSON.parse(event.data); }
+        catch (error) { showNotice("Received an invalid response from the receiver.", true); return; }
+        if (message.prefix === "error") {
+          pendingSettings = "";
+          showNotice(message.message, true);
+        } else if (message.prefix === "settings") {
+          savedSource = message.saved_source;
+          byId("saved-source").textContent = savedSource || "None";
+          byId("clear-saved").disabled = !savedSource;
+          if (document.activeElement !== byId("receiver-id") || pendingSettings === "identity")
+            byId("receiver-id").value = message.receiver_id;
+          if (pendingSettings) {
+            showNotice(pendingSettings === "identity" ? "Receiver ID saved." : "Startup source updated.");
+            pendingSettings = "";
+          }
+          renderCurrent();
+        } else if (message.prefix === "discover_source") {
+          renderSources(message.source_list);
+        } else if (message.prefix === "playing_source") {
+          const entries = Object.entries(message.source_list);
+          currentSource = entries.length ? {id: entries[0][0], name: entries[0][1].name} : null;
+          renderCurrent();
+        }
+      };
+    }
 
-  function connect_source(source_id){
-    var render_object = {prefix: "connect_source", action: source_id};
-    var render_json = JSON.stringify(render_object);
-    websocket.send(render_json);
-    var render_object = {prefix: "refresh", action: "refresh"};
-    var render_json = JSON.stringify(render_object);
-    websocket.send(render_json);
-  }
+    function renderCurrent() {
+      const container = byId("playingContainer");
+      container.replaceChildren();
+      byId("monitor-status").textContent = currentSource ? "Monitoring" : "Idle";
+      byId("monitor-status").classList.toggle("active", !!currentSource);
+      if (!currentSource) {
+        const text = document.createElement("p");
+        text.className = "empty-text";
+        text.textContent = savedSource ? `No source active. Saved for startup: ${savedSource}` : "Nothing is playing yet. Choose a source below to get started.";
+        container.append(text);
+        return;
+      }
+      const info = document.createElement("div");
+      info.className = "stream-info";
+      const icon = document.createElement("span");
+      icon.className = "stream-icon";
+      icon.textContent = "▶";
+      const details = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = currentSource.name;
+      const description = document.createElement("p");
+      description.textContent = currentSource.name === savedSource ? "Saved for startup" : "Active on this receiver";
+      details.append(title, description);
+      info.append(icon, details);
+      const actions = document.createElement("div");
+      actions.className = "actions";
+      const save = document.createElement("button");
+      save.className = "button button-primary";
+      save.textContent = currentSource.name === savedSource ? "Saved for startup" : "Save for startup";
+      save.disabled = currentSource.name === savedSource;
+      save.onclick = () => {
+        if (send({prefix: "save_streams", action: "save"})) pendingSettings = "source";
+      };
+      const stop = document.createElement("button");
+      stop.className = "button button-secondary";
+      stop.textContent = "Stop";
+      stop.onclick = () => {
+        if (send({prefix: "disconnect_source", action: currentSource.id})) refreshSources();
+      };
+      actions.append(save, stop);
+      container.append(info, actions);
+    }
 
-  function disconnect_source(source_id){
-    var render_object = {prefix: "disconnect_source", action: source_id};
-    var render_json = JSON.stringify(render_object);
-    websocket.send(render_json);
-    var render_object = {prefix: "refresh", action: "refresh"};
-    var render_json = JSON.stringify(render_object);
-    websocket.send(render_json);
-  }
+    function renderSources(sources) {
+      const container = byId("sourceContainer");
+      const entries = Object.entries(sources);
+      byId("source-count").textContent = entries.length;
+      container.replaceChildren();
+      if (!entries.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = "No available sources found. Sources on your network will appear here automatically.";
+        container.append(empty);
+        return;
+      }
+      entries.forEach(([id, source]) => {
+        const card = document.createElement("article");
+        card.className = "source-card";
+        const icon = document.createElement("span");
+        icon.className = "source-icon";
+        icon.textContent = "◈";
+        const title = document.createElement("h3");
+        title.textContent = source.name;
+        const address = document.createElement("p");
+        address.textContent = source.url || "NDI source";
+        const button = document.createElement("button");
+        button.className = "button button-secondary";
+        button.textContent = "Monitor source";
+        button.onclick = () => {
+          if (send({prefix: "connect_source", action: id, name: source.name})) refreshSources();
+        };
+        card.append(icon, title, address, button);
+        container.append(card);
+      });
+    }
 
-  function save_streams(){
-    var render_object = {prefix: "save_streams", action: "save"};
-    var render_json = JSON.stringify(render_object);
-    websocket.send(render_json);
-  }
-</script>
-
+    function route() {
+      const settings = location.hash === "#settings";
+      byId("settings-page").hidden = !settings;
+      byId("sources-page").hidden = settings;
+      document.querySelectorAll(".nav-link").forEach(link => {
+        const active = link.dataset.page === (settings ? "settings" : "sources");
+        link.classList.toggle("selected", active);
+        if (active) link.setAttribute("aria-current", "page");
+        else link.removeAttribute("aria-current");
+      });
+    }
+    byId("refresh").addEventListener("click", refreshSources);
+    byId("settings-form").addEventListener("submit", event => {
+      event.preventDefault();
+      const receiverId = byId("receiver-id").value.trim();
+      if (!receiverId) { showNotice("Enter a receiver ID.", true); return; }
+      if (send({prefix: "set_receiver_id", action: "save", receiver_id: receiverId})) pendingSettings = "identity";
+    });
+    byId("clear-saved").addEventListener("click", () => {
+      if (send({prefix: "clear_saved_source", action: "clear"})) pendingSettings = "source";
+    });
+    window.addEventListener("hashchange", route);
+    route();
+    connect();
+  </script>
 </body>
 </html>

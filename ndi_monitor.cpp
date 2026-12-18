@@ -28,6 +28,8 @@
 
 #include <getopt.h> 
 #include <condition_variable>
+#include <chrono>
+#include "settings.h"
 
 #include <Processing.NDI.Lib.h>
 
@@ -47,6 +49,10 @@ struct discovered_source {
   std::string url;
 };
 static std::vector<discovered_source> discovered_sources;
+static std::string settings_path = "/opt/ndi_monitor/settings.json";
+static monitor_settings app_settings;
+static bool restore_pending = false;
+static bool restore_on_failure = false;
 
 
 struct monitor {
@@ -89,6 +95,7 @@ monitor::monitor(const char* source, const char* url)
                                        : NDIlib_recv_color_format_BGRX_BGRA;
   settings.bandwidth = NDIlib_recv_bandwidth_highest;
   settings.allow_video_fields = false;
+  settings.p_ndi_recv_name = app_settings.receiver_id.empty() ? nullptr : app_settings.receiver_id.c_str();
   m_pNDI_recv = NDIlib_recv_create_v3(&settings);
   if (!m_pNDI_recv) throw std::runtime_error("Cannot create NDI receiver");
   try {
@@ -206,6 +213,51 @@ static void report_error(struct mg_connection* c, const char* message) {
   }
 }
 
+static void send_settings(struct mg_connection* c) {
+  char* json = mjson_aprintf(
+      "{\"prefix\":\"settings\",\"action\":\"display\",\"receiver_id\":%Q,\"saved_source\":%Q}",
+      app_settings.receiver_id.c_str(), app_settings.saved_source.c_str());
+  if (!json) {
+    report_error(c, "Cannot encode settings");
+    return;
+  }
+  mg_ws_send(c, json, strlen(json), WEBSOCKET_OP_TEXT);
+  free(json);
+}
+
+static void broadcast_settings() {
+  for (struct mg_connection* client = mgr.conns; client; client = client->next)
+    if (client->label[0] == 'W') send_settings(client);
+}
+
+static std::string json_string(const std::string& value) {
+  char* encoded = mjson_aprintf("%Q", value.c_str());
+  if (!encoded) throw std::runtime_error("Cannot encode source list");
+  std::string result(encoded);
+  free(encoded);
+  return result;
+}
+
+static void restore_saved_source() {
+  if (!restore_pending || app_settings.saved_source.empty()) return;
+  uint32_t count = 0;
+  const NDIlib_source_t* sources = NDIlib_find_get_current_sources(pNDI_find, &count);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (sources[i].p_ndi_name && app_settings.saved_source == sources[i].p_ndi_name) {
+      try {
+        std::unique_ptr<monitor> instance(new monitor(sources[i].p_ndi_name, sources[i].p_url_address));
+        ndi_running_name[0] = app_settings.saved_source;
+        p_monitors[0] = instance.release();
+        restore_pending = false;
+        restore_on_failure = true;
+      } catch (const std::exception& error) {
+        fprintf(stderr, "Cannot restore saved source: %s\n", error.what());
+      }
+      return;
+    }
+  }
+}
+
 static bool parse_id(const std::string& text, size_t limit, size_t& id) {
   if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
     return false;
@@ -223,7 +275,6 @@ static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data){
   }
   if (ev == MG_EV_HTTP_MSG){
   struct mg_http_message *hm = (struct mg_http_message *) ev_data;
-  struct mg_connection *c2 = mgr.conns;
    if(mg_http_match_uri(hm, "/ws")){ //upgrade to WebSocket
       mg_ws_upgrade(c, hm, NULL);
    }else if(mg_http_match_uri(hm, "/rest")) { //handle REST events
@@ -245,6 +296,36 @@ static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data){
     }
     std::string prefix_string = convertToString(prefix_buf);
     std::string action_string = convertToString(action_buf);
+    if (prefix_string == "get_settings" && action_string == "get") {
+      send_settings(c);
+    }
+    if (prefix_string == "set_receiver_id" && action_string == "save") {
+      try {
+        std::string message(wm->data.ptr, wm->data.len);
+        monitor_settings updated = app_settings;
+        updated.receiver_id = setting_string(message, "$.receiver_id");
+        write_settings(settings_path, updated);
+        app_settings = updated;
+        send_settings(c);
+        broadcast_settings();
+      } catch (const std::exception& error) {
+        report_error(c, error.what());
+      }
+    }
+    if (prefix_string == "clear_saved_source" && action_string == "clear") {
+      try {
+        monitor_settings updated = app_settings;
+        updated.saved_source.clear();
+        write_settings(settings_path, updated);
+        app_settings = updated;
+        restore_pending = false;
+        restore_on_failure = false;
+        send_settings(c);
+        broadcast_settings();
+      } catch (const std::exception& error) {
+        report_error(c, error.what());
+      }
+    }
     if(prefix_string == "refresh"){
      if(action_string == "refresh"){
 
@@ -270,9 +351,9 @@ static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data){
        if(conflict == 0){ //since this is not running on a receiver - display
         //std::cout << "Source IP: " << p_sources[i].p_url_address << std::endl;
         if(source_json == ""){
-         source_json += "\""+source_id + "\":{\"name\":\""+ndi_string+"\",\"url\":\""+url_string+"\"}";  
+         source_json += "\""+source_id + "\":{\"name\":"+json_string(ndi_string)+",\"url\":"+json_string(url_string)+"}";
         }else{
-         source_json += ",\""+source_id + "\":{\"name\":\""+ndi_string+"\",\"url\":\""+url_string+"\"}";  
+         source_json += ",\""+source_id + "\":{\"name\":"+json_string(ndi_string)+",\"url\":"+json_string(url_string)+"}";
         }
        }
       }
@@ -293,9 +374,9 @@ static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data){
        if(ndi_running_name[i] != ""){ //make sure receiver is not empty
         std::string source_id = std::to_string(i); 
         if(source_json == ""){
-         source_json += "\""+source_id + "\":{\"name\":\""+ndi_running_name[i]+"\"}";  
+         source_json += "\""+source_id + "\":{\"name\":"+json_string(ndi_running_name[i])+"}";
         }else{
-         source_json += ",\""+source_id + "\":{\"name\":\""+ndi_running_name[i]+"\"}";  
+         source_json += ",\""+source_id + "\":{\"name\":"+json_string(ndi_running_name[i])+"}";
         }
        }
       }
@@ -316,6 +397,20 @@ static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data){
      if (!parse_id(action_string, discovered_sources.size(), source_id)) {
        report_error(c, "Invalid or stale NDI source ID; refresh sources");
        return;
+     }
+     const char* name_token = nullptr;
+     int name_length = 0;
+     if (mjson_find(wm->data.ptr, wm->data.len, "$.name", &name_token, &name_length)) {
+       try {
+         if (setting_string(std::string(wm->data.ptr, wm->data.len), "$.name") !=
+             discovered_sources[source_id].name) {
+           report_error(c, "Source list changed; refresh sources and try again");
+           return;
+         }
+       } catch (const std::exception& error) {
+         report_error(c, error.what());
+         return;
+       }
      }
      int stored = 0;
      int monitor_id = 0;
@@ -346,6 +441,8 @@ static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data){
             source.name.c_str(), source.url.empty() ? nullptr : source.url.c_str()));
         ndi_running_name[monitor_id] = ndi_string;
         p_monitors[monitor_id] = instance.release();
+        restore_pending = false;
+        restore_on_failure = false;
       } catch (const std::exception& error) {
         report_error(c, error.what());
       }
@@ -363,17 +460,23 @@ static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data){
      delete p_monitors[source_id]; //delete receiver
      p_monitors[source_id] = nullptr;
      ndi_running_name[source_id] = ""; //update the running receiver
+     restore_pending = false;
+     restore_on_failure = false;
     }
 
     if(prefix_string == "save_streams"){
-     std::ofstream preset_file("/opt/ndi_monitor/assets/presets.txt");
-     for(uint32_t i = 0; i < no_monitors; i++){
-      if(ndi_running_name[i] != ""){ //make sure a receiver is stored before trying to save in file
-      preset_file << ndi_running_name[i];
-      preset_file << std::endl;
-      }
+     try {
+       monitor_settings updated = app_settings;
+       updated.saved_source = ndi_running_name[0];
+       write_settings(settings_path, updated);
+       app_settings = updated;
+       restore_pending = false;
+       restore_on_failure = false;
+       send_settings(c);
+       broadcast_settings();
+     } catch (const std::exception& error) {
+       report_error(c, error.what());
      }
-     preset_file.close();
     }
     
   }
@@ -421,6 +524,32 @@ int main (int argc, char *argv[]){
    }
   }
 
+  try {
+    std::ifstream previous_settings(settings_path, std::ios::binary);
+    const bool new_settings = !previous_settings || previous_settings.peek() == std::ifstream::traits_type::eof();
+    std::string initial_source;
+    if (new_settings) {
+      errno = 0;
+      std::ifstream legacy("/opt/ndi_monitor/assets/presets.txt");
+      if (!legacy && errno != ENOENT)
+        throw std::runtime_error(std::string("Cannot open legacy presets: ") + std::strerror(errno));
+      std::string source;
+      while (std::getline(legacy, source)) {
+        if (source.empty()) continue;
+        if (!valid_setting_string(source, 1024, false))
+          throw std::runtime_error("Invalid legacy saved source");
+        initial_source = source;
+        break;
+      }
+      app_settings = load_settings(settings_path, initial_source);
+      if (legacy.bad()) throw std::runtime_error("Cannot read legacy presets");
+    }
+    restore_pending = !app_settings.saved_source.empty();
+  } catch (const std::exception& error) {
+    fprintf(stderr, "Settings: %s\n", error.what());
+    return EXIT_FAILURE;
+  }
+
   if(!NDIlib_initialize()){	
 	 fprintf(stderr, "Cannot initialize NDI.\n");
 	 return EXIT_FAILURE;
@@ -438,40 +567,16 @@ int main (int argc, char *argv[]){
   signal(SIGINT, [](int) { stopping = 1; });
   signal(SIGTERM, [](int) { stopping = 1; });
 
-  std::string output_text; //preset file is temporary stored in this variable
-  std::ifstream preset_file("/opt/ndi_monitor/assets/presets.txt"); //open the presets file
-  while(getline(preset_file, output_text)){
-   if (output_text.empty()) continue;
-   int stored = 0;
-   int monitor_id = 0;
-   const char* ndi_name = output_text.c_str();;
-   std::string ndi_string = ndi_name;
-   for(uint32_t i = 0; i < no_monitors; i++){
-    if(stored == 0){
-     if(ndi_running_name[i] == ""){ //empty string array - make sure it is empty before trying to start receiver
-      stored = 1;
-      monitor_id = i;
-     } 
-    }
-   }
-   if (!stored) {
-    fprintf(stderr, "Only one monitor is supported; ignoring extra presets\n");
-    break;
-   }
-   try {
-    std::unique_ptr<monitor> instance(new monitor(ndi_name));
-    ndi_running_name[monitor_id] = ndi_string;
-    p_monitors[monitor_id] = instance.release();
-   } catch (const std::exception& error) {
-    fprintf(stderr, "Cannot restore preset: %s\n", error.what());
-   }
-  }
-                               
   mg_mgr_init(&mgr);
   const bool listening = mg_http_listen(&mgr, "http://0.0.0.0:80", fn, NULL) != nullptr;
   if (!listening) fprintf(stderr, "Cannot listen on port 80\n");
+  auto next_restore = std::chrono::steady_clock::now();
   while (listening && !stopping) {
    mg_mgr_poll(&mgr, 10);
+   if (restore_pending && std::chrono::steady_clock::now() >= next_restore) {
+    restore_saved_source();
+    next_restore = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+   }
    for (uint32_t i = 0; i < no_monitors; ++i) {
     if (p_monitors[i]) p_monitors[i]->present_pending();
     if (p_monitors[i] && p_monitors[i]->failed()) {
@@ -480,6 +585,8 @@ int main (int argc, char *argv[]){
      delete p_monitors[i];
      p_monitors[i] = nullptr;
      ndi_running_name[i].clear();
+     if (restore_on_failure && !app_settings.saved_source.empty())
+       restore_pending = true;
     }
    }
   }

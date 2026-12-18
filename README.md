@@ -4,6 +4,7 @@ NDI Monitor connects to a Full NDI stream using the native NDI SDK. All builds p
 
 ## Features
 - Manage NDI sources using the integrated web server
+- Save a source to restore on startup and configure the NDI receiver ID
 - Direct SDK capture with GPU-scaled KMS/DRM output
 - Uses the latest version of NDI - NDI 6
 
@@ -100,9 +101,22 @@ ndi_monitor
 
 On all architectures, run from a dedicated console; the service sets `SDL_VIDEODRIVER=KMSDRM`. To run it manually, use `SDL_VIDEODRIVER=KMSDRM ndi_monitor`. The renderer requires an accelerated SDL2 KMS/DRM backend and fails rather than silently switching to CPU rendering. Use `ndi_monitor --framebuffer /dev/fb0` to explicitly select the legacy fbdev output. Only one source can be displayed at a time; stop it before selecting another. Stopping a source or shutting down clears the display.
 
+Choose **Save for startup** while monitoring a source to restore it when the application starts. The receiver waits for the saved source to appear on the network; stopping or changing the active source does not change the saved selection. Use **Settings** to clear the saved source or edit the receiver ID, which defaults to the machine name and takes effect when the next receiver starts.
+
+Settings are stored in `/opt/ndi_monitor/settings.json`. On first startup, an existing `/opt/ndi_monitor/assets/presets.txt` is imported if present. The web interface and settings file allow control of the receiver without authentication; restrict access to trusted networks and users.
+
 ## Install service file for starting ndi_monitor on boot
 
-By default this service runs as the `ndi` user with supplementary `video` group access to DRM or framebuffer devices. Create that user or customize it before installing. The service selects SDL's KMSDRM driver; depending on the system, it may also need access to an available dedicated TTY. Use `--framebuffer /dev/fb1` in `ExecStart` to use fbdev instead:
+By default this service runs as the `ndi` user with supplementary `video` group access to DRM or framebuffer devices. Create that user or customize it before installing. The service must be able to replace its settings file atomically. If the `ndi` user did not exist when running the installer, configure permissions after creating it:
+
+```
+sudo chgrp "$(id -gn ndi)" /opt/ndi_monitor
+sudo chmod 1775 /opt/ndi_monitor
+sudo chown ndi /opt/ndi_monitor/settings.json
+sudo chmod 600 /opt/ndi_monitor/settings.json
+```
+
+The sticky bit prevents the service user from replacing the root-owned installation directories. For a customized service user, substitute that user and its primary group. Run manual instances as the same user, or restore ownership after running as another user. The service selects SDL's KMSDRM driver; depending on the system, it may also need access to an available dedicated TTY. Use `--framebuffer /dev/fb1` in `ExecStart` to use fbdev instead:
 
 ```
 sudo nano ./ndi_monitor.service
@@ -116,6 +130,23 @@ sudo systemctl start ndi_monitor.service
 ```
 
 ## Development checks
+
+The settings tests require only the system compiler:
+
+```
+cc -Iinclude -c mjson.c -o /tmp/ndi-mjson.o
+g++ -std=c++14 -Wall -Wextra -Werror -Iinclude tests/settings_test.cpp /tmp/ndi-mjson.o -o /tmp/ndi-settings-test
+/tmp/ndi-settings-test
+```
+
+With SDL2 development headers, the settings and source-restoration integration test uses mock NDI and display fixtures:
+
+```
+cc -Iinclude -c mongoose.c -o /tmp/ndi-mongoose.o
+g++ -std=c++14 -pthread -Iinclude $(pkg-config --cflags sdl2) tests/settings_integration_test.cpp \
+  /tmp/ndi-mongoose.o /tmp/ndi-mjson.o -o /tmp/ndi-settings-integration-test
+/tmp/ndi-settings-integration-test
+```
 
 The fbdev tests need only the system compiler and Linux headers:
 
