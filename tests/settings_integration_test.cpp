@@ -11,26 +11,25 @@
 #include <sys/socket.h>
 #include <signal.h>
 
-#define NDI_MONITOR_FRAMEBUFFER_H
-class framebuffer {
- public:
-  explicit framebuffer(const char*) {}
-  void render(const uint8_t*, int, int, int, double) {}
-  void clear() {}
-};
-
 #define NDI_MONITOR_GPU_OUTPUT_H
 static int idle_renders = 0;
-static int idle_gpu_instances = 0;
+static int idle_gpu_instances = 0, idle_gpu_creates = 0, idle_gpu_discards = 0;
 static bool idle_saw_yuv = false;
 static bool idle_planar_supported = true;
 class gpu_output {
  public:
-  gpu_output() { ++idle_gpu_instances; }
+  gpu_output() { ++idle_gpu_instances; ++idle_gpu_creates; }
   ~gpu_output() { --idle_gpu_instances; }
   bool supports_yuv420() const { return idle_planar_supported; }
+  bool supports_uyvy() const { return true; }
+  bool accepts_uyvy() const { return true; }
+  const std::string& renderer_name() const { static const std::string name = "mock"; return name; }
+  void set_uyvy_to_yuv420(bool) {}
+  void upload(const uint8_t*, int, int, int, Uint32) {}
+  void present(double) {}
   void render(const uint8_t* pixels, int width, int height, int stride, Uint32 format, double,
-              SDL_YUV_CONVERSION_MODE = SDL_YUV_CONVERSION_AUTOMATIC) {
+              SDL_YUV_CONVERSION_MODE = SDL_YUV_CONVERSION_AUTOMATIC,
+              const uint8_t* = nullptr, int = 0, const uint8_t* = nullptr, int = 0) {
     if (width == 1 && height == 1) {
       assert(stride == 4 && format == SDL_PIXELFORMAT_BGRA32);
       assert(pixels[0] == 0 && pixels[1] == 0 && pixels[2] == 0 && pixels[3] == 255);
@@ -39,6 +38,7 @@ class gpu_output {
     ++idle_renders;
   }
   void clear() {}
+  void discard_frame() { ++idle_gpu_discards; }
 };
 
 #define main ndi_monitor_main
@@ -52,6 +52,7 @@ static NDIlib_source_t source = {"Test \"camera\"", "127.0.0.1:5960"};
 
 extern "C" bool NDIlib_initialize() { return true; }
 extern "C" void NDIlib_destroy() {}
+extern "C" const char* NDIlib_version() { return "NDI SDK TEST 6.0"; }
 extern "C" NDIlib_find_instance_t NDIlib_find_create_v2(const NDIlib_find_create_t*) {
   return reinterpret_cast<NDIlib_find_instance_t>(&token);
 }
@@ -63,18 +64,28 @@ extern "C" const NDIlib_source_t* NDIlib_find_get_current_sources(
 }
 extern "C" NDIlib_recv_instance_t NDIlib_recv_create_v3(const NDIlib_recv_create_v3_t* settings) {
   created_receiver = settings->p_ndi_recv_name;
-  assert(std::string(settings->source_to_connect_to.p_ndi_name) == source.p_ndi_name);
-  assert(std::string(settings->source_to_connect_to.p_url_address) == source.p_url_address);
+  assert(!settings->source_to_connect_to.p_ndi_name);
   return reinterpret_cast<NDIlib_recv_instance_t>(&token);
 }
-extern "C" void NDIlib_recv_destroy(NDIlib_recv_instance_t) {}
-extern "C" NDIlib_frame_type_e NDIlib_recv_capture_v3(
-    NDIlib_recv_instance_t, NDIlib_video_frame_v2_t*, NDIlib_audio_frame_v3_t*,
-    NDIlib_metadata_frame_t*, uint32_t) {
-  std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  return NDIlib_frame_type_none;
+extern "C" void NDIlib_recv_connect(NDIlib_recv_instance_t, const NDIlib_source_t* selected) {
+  if (!selected) return;
+  assert(std::string(selected->p_ndi_name) == source.p_ndi_name);
+  assert(std::string(selected->p_url_address) == source.p_url_address);
 }
-extern "C" void NDIlib_recv_free_video_v2(NDIlib_recv_instance_t, const NDIlib_video_frame_v2_t*) {}
+extern "C" void NDIlib_recv_destroy(NDIlib_recv_instance_t) {}
+extern "C" NDIlib_framesync_instance_t NDIlib_framesync_create(NDIlib_recv_instance_t) {
+  return reinterpret_cast<NDIlib_framesync_instance_t>(&token);
+}
+extern "C" void NDIlib_framesync_destroy(NDIlib_framesync_instance_t) {}
+extern "C" void NDIlib_framesync_capture_video(
+    NDIlib_framesync_instance_t, NDIlib_video_frame_v2_t* frame, NDIlib_frame_format_type_e) {
+  std::memset(frame, 0, sizeof(*frame));
+}
+extern "C" void NDIlib_framesync_free_video(NDIlib_framesync_instance_t, NDIlib_video_frame_v2_t*) {}
+extern "C" void NDIlib_recv_get_performance(
+    NDIlib_recv_instance_t, NDIlib_recv_performance_t* total, NDIlib_recv_performance_t* dropped) {
+  total->video_frames = dropped->video_frames = 0;
+}
 
 static void command(mg_connection& client, const char* json) {
   mg_ws_message message = {};
@@ -162,6 +173,31 @@ int main(int argc, char** argv) {
   assert(!restore_pending && p_monitors[0] && created_receiver == "Studio A");
   command(client, "{\"prefix\":\"clear_saved_source\",\"action\":\"clear\"}");
   assert(load_settings(settings_path).saved_source.empty() && p_monitors[0]);
+  const auto sent = [&client] {
+    return std::string(reinterpret_cast<char*>(client.send.buf), client.send.len);
+  };
+  mg_iobuf_free(&client.send);
+  command(client, "{\"prefix\":\"set_video_pipeline\",\"action\":\"save\",\"video_pipeline\":\"rgb\"}");
+  assert(load_settings(settings_path).video_pipeline == "rgb" && app_settings.video_pipeline == "rgb");
+  assert(p_monitors[0] && ndi_running_name[0] == source.p_ndi_name &&
+         ndi_running_url[0] == source.p_url_address);
+  assert(sent().find("\"video_pipeline\":\"rgb\"") != std::string::npos);
+  mg_iobuf_free(&client.send);
+  command(client, "{\"prefix\":\"set_video_pipeline\",\"action\":\"save\",\"video_pipeline\":\"bogus\"}");
+  assert(load_settings(settings_path).video_pipeline == "rgb");
+  assert(sent().find("\"prefix\":\"error\"") != std::string::npos);
+  mg_iobuf_free(&client.send);
+  sample_cpu_usage();
+  command(client, "{\"prefix\":\"get_status\",\"action\":\"get\"}");
+  assert(sent().find("\"prefix\":\"status\"") != std::string::npos);
+  assert(sent().find("\"ndi_version\":\"NDI SDK TEST 6.0\"") != std::string::npos);
+  assert(sent().find("\"renderer\":\"mock\"") != std::string::npos);
+  assert(sent().find("\"memory_kib\":") != std::string::npos);
+  assert(sent().find("\"active_pipeline\":\"rgb\"") != std::string::npos);
+  mg_iobuf_free(&client.send);
+  command(client, "{\"prefix\":\"restart\",\"action\":\"restart\"}");
+  assert(restart_requested);
+  restart_requested = false;
   command(client, "{\"prefix\":\"set_receiver_id\",\"action\":\"save\",\"receiver_id\":\"\"}");
   assert(load_settings(settings_path).receiver_id == "Studio A");
   command(client, "{\"prefix\":\"disconnect_source\",\"action\":\"0\"}");
@@ -197,7 +233,9 @@ int main(int argc, char** argv) {
   command(client, "{\"prefix\":\"connect_source\",\"action\":\"0\",\"name\":\"Test \\\"camera\\\"\"}");
   assert(p_monitors[0] && !idle_display && idle_gpu_instances == 1);
   command(client, "{\"prefix\":\"disconnect_source\",\"action\":\"0\"}");
-  assert(!p_monitors[0] && idle_gpu_instances == 0);
+  assert(!p_monitors[0] && idle_gpu_instances == 1);
+  // Every stream/idle switch reuses the one display instead of reinitializing SDL.
+  assert(idle_gpu_creates == 1 && idle_gpu_discards > 5);
   idle_planar_supported = false;
   idle_saw_yuv = false;
   idle_display.reset(new idle_output());

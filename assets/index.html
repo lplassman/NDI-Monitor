@@ -19,6 +19,7 @@
         <nav aria-label="Main navigation">
           <a class="nav-link" data-page="sources" href="#sources"><span aria-hidden="true">&#9638;</span> Sources</a>
           <a class="nav-link" data-page="settings" href="#settings"><span aria-hidden="true">&#9881;</span> Settings</a>
+          <a class="nav-link" data-page="system" href="#system"><span aria-hidden="true">&#9636;</span> System</a>
         </nav>
         <div class="sidebar-note"><span class="status-dot"></span><div><strong>Local receiver</strong><p>Manage your NDI output from this device.</p></div></div>
       </aside>
@@ -68,6 +69,65 @@
               <p class="field-help">Maximum file size: 256 MiB. Uploading replaces the previous idle media.</p>
               <button class="button button-primary" id="idle-upload" type="submit">Upload and use</button>
             </form>
+            <form id="pipeline-form" class="panel settings-panel pipeline-panel">
+              <p class="eyebrow">VIDEO</p><h2>Video pipeline</h2>
+              <p class="section-description">How live NDI video reaches the GPU. Automatic picks the most efficient path the renderer supports. Saving restarts the current stream with the new pipeline.</p>
+              <fieldset class="choice-list">
+                <legend class="visually-hidden">Video pipeline</legend>
+                <label class="choice"><input type="radio" name="pipeline" value="auto"><span><strong>Automatic</strong><small>Native UYVY, then GPU YUV 4:2:0, then SDK RGB.</small></span><em class="badge" data-support="auto"></em></label>
+                <label class="choice"><input type="radio" name="pipeline" value="uyvy"><span><strong>Native UYVY</strong><small>Full 4:2:2 color with no CPU conversion. Needs a renderer with packed YUV textures.</small></span><em class="badge" data-support="uyvy"></em></label>
+                <label class="choice"><input type="radio" name="pipeline" value="yuv420"><span><strong>GPU YUV 4:2:0</strong><small>One light CPU repack; the GPU converts color. Halves vertical color resolution.</small></span><em class="badge" data-support="yuv420"></em></label>
+                <label class="choice"><input type="radio" name="pipeline" value="rgb"><span><strong>SDK RGB</strong><small>The NDI SDK converts to BGRA on the CPU. Works with any renderer; highest CPU use.</small></span><em class="badge" data-support="rgb"></em></label>
+              </fieldset>
+              <p class="field-help" id="pipeline-note">Renderer support is detected when the display starts.</p>
+              <button class="button button-primary" id="pipeline-save" type="submit">Save pipeline</button>
+            </form>
+          </div>
+        </section>
+        <section id="system-page" hidden>
+          <div class="page-heading">
+            <div><p class="eyebrow">DIAGNOSTICS</p><h1>System</h1><p class="subtitle">Live health of this receiver. Updates every two seconds.</p></div>
+            <span class="live-label"><span class="status-dot"></span> Live</span>
+          </div>
+          <div class="stat-grid">
+            <article class="stat-card">
+              <div class="stat-top"><span class="stat-icon cpu" aria-hidden="true">&#9881;</span><p class="eyebrow">CPU · NDI MONITOR</p></div>
+              <strong class="stat-value" id="cpu-process">—</strong>
+              <div class="meter" aria-hidden="true"><span id="cpu-process-bar"></span></div>
+              <p class="stat-caption" id="cpu-process-caption">100% equals one fully used core.</p>
+            </article>
+            <article class="stat-card">
+              <div class="stat-top"><span class="stat-icon system" aria-hidden="true">&#9636;</span><p class="eyebrow">CPU · WHOLE SYSTEM</p></div>
+              <strong class="stat-value" id="cpu-system">—</strong>
+              <div class="meter" aria-hidden="true"><span id="cpu-system-bar"></span></div>
+              <p class="stat-caption" id="cpu-system-caption">Across all cores.</p>
+            </article>
+            <article class="stat-card">
+              <div class="stat-top"><span class="stat-icon memory" aria-hidden="true">&#9638;</span><p class="eyebrow">MEMORY · NDI MONITOR</p></div>
+              <strong class="stat-value" id="memory">—</strong>
+              <p class="stat-caption" id="memory-caption">Resident memory used by the process.</p>
+            </article>
+            <article class="stat-card">
+              <div class="stat-top"><span class="stat-icon uptime" aria-hidden="true">&#9719;</span><p class="eyebrow">UPTIME</p></div>
+              <strong class="stat-value" id="uptime">—</strong>
+              <p class="stat-caption" id="uptime-caption">Since the service process started.</p>
+            </article>
+            <article class="stat-card">
+              <div class="stat-top"><span class="stat-icon ndi" aria-hidden="true">N</span><p class="eyebrow">NDI SDK</p></div>
+              <strong class="stat-value stat-text" id="ndi-version">—</strong>
+              <p class="stat-caption">Runtime library reported by the SDK.</p>
+            </article>
+            <article class="stat-card">
+              <div class="stat-top"><span class="stat-icon video" aria-hidden="true">&#9655;</span><p class="eyebrow">VIDEO PIPELINE</p></div>
+              <strong class="stat-value stat-text" id="active-pipeline">—</strong>
+              <p class="stat-caption" id="renderer-caption">Renderer not detected yet.</p>
+            </article>
+            <article class="stat-card restart-card">
+              <div class="stat-top"><span class="stat-icon restart" aria-hidden="true">&#8635;</span><p class="eyebrow">MAINTENANCE</p></div>
+              <strong class="stat-value stat-text">Restart service</strong>
+              <p class="stat-caption">Restarts the NDI Monitor process. Video stops briefly and the saved source is restored.</p>
+              <button class="button button-danger" id="restart" type="button">Restart process</button>
+            </article>
           </div>
         </section>
       </main>
@@ -79,6 +139,11 @@
     let currentSource = null;
     let savedSource = "";
     let pendingSettings = "";
+    let videoPipeline = "auto";
+    let pipelineDirty = false;
+    let lastStatus = null;
+    let restarting = false;
+    const pipelineNames = {uyvy: "Native UYVY", yuv420: "GPU YUV 4:2:0", rgb: "SDK RGB", auto: "Automatic"};
     const byId = id => document.getElementById(id);
 
     function showNotice(message, error = false) {
@@ -109,6 +174,8 @@
         byId("connection-text").textContent = "Connected";
         refreshSources();
         send({prefix: "get_settings", action: "get"});
+        send({prefix: "get_status", action: "get"});
+        if (restarting) { restarting = false; byId("restart").disabled = false; showNotice("NDI Monitor restarted."); }
         clearInterval(refreshTimer);
         refreshTimer = setInterval(refreshSources, 3000);
       };
@@ -137,11 +204,20 @@
             byId("receiver-id").value = message.receiver_id;
           if (pendingSettings) {
             showNotice(pendingSettings === "identity" ? "Receiver ID saved." :
-              pendingSettings === "idle-black" ? "Idle output set to black." : "Startup source updated.");
+              pendingSettings === "idle-black" ? "Idle output set to black." :
+              pendingSettings === "pipeline" ? "Video pipeline saved." : "Startup source updated.");
             pendingSettings = "";
           }
           if (message.idle_error) showNotice(`Idle output: ${message.idle_error}`, true);
+          videoPipeline = message.video_pipeline || "auto";
+          if (!pipelineDirty) selectPipeline(videoPipeline);
           renderCurrent();
+        } else if (message.prefix === "status") {
+          renderStatus(message);
+        } else if (message.prefix === "restarting") {
+          restarting = true;
+          byId("restart").disabled = true;
+          showNotice("Restarting NDI Monitor. This page reconnects automatically.");
         } else if (message.prefix === "discover_source") {
           renderSources(message.source_list);
         } else if (message.prefix === "playing_source") {
@@ -150,6 +226,72 @@
           renderCurrent();
         }
       };
+    }
+
+    function selectPipeline(value) {
+      document.querySelectorAll('input[name="pipeline"]').forEach(input => { input.checked = input.value === value; });
+    }
+
+    function formatUptime(seconds) {
+      const d = Math.floor(seconds / 86400), h = Math.floor(seconds % 86400 / 3600);
+      const m = Math.floor(seconds % 3600 / 60), s = Math.floor(seconds % 60);
+      if (d) return `${d}d ${h}h ${m}m`;
+      if (h) return `${h}h ${m}m ${s}s`;
+      return m ? `${m}m ${s}s` : `${s}s`;
+    }
+
+    function setMeter(id, percent) {
+      const bar = byId(id);
+      const clamped = Math.max(0, Math.min(100, percent));
+      bar.style.width = `${clamped}%`;
+      bar.classList.toggle("warn", clamped >= 60 && clamped < 85);
+      bar.classList.toggle("hot", clamped >= 85);
+    }
+
+    function tickUptime() {
+      if (!lastStatus) return;
+      byId("uptime").textContent = formatUptime(lastStatus.uptime + (Date.now() - lastStatus.receivedAt) / 1000);
+    }
+
+    function renderStatus(status) {
+      lastStatus = {...status, receivedAt: Date.now()};
+      const cores = status.cpu_cores || 1;
+      byId("cpu-process").textContent = `${status.cpu_process.toFixed(1)}%`;
+      setMeter("cpu-process-bar", status.cpu_process / cores);
+      byId("cpu-process-caption").textContent = `100% equals one core · ${(status.cpu_process / cores).toFixed(1)}% of ${cores} cores`;
+      if (status.cpu_system === null) {
+        byId("cpu-system").textContent = "Unavailable";
+        setMeter("cpu-system-bar", 0);
+        byId("cpu-system-caption").textContent = "/proc/stat is not readable on this system.";
+      } else {
+        byId("cpu-system").textContent = `${status.cpu_system.toFixed(1)}%`;
+        setMeter("cpu-system-bar", status.cpu_system);
+        byId("cpu-system-caption").textContent = `Across all ${cores} cores.`;
+      }
+      if (status.memory_kib === null || status.memory_kib === undefined) {
+        byId("memory").textContent = "Unavailable";
+        byId("memory-caption").textContent = "/proc/self/statm is not readable on this system.";
+      } else {
+        byId("memory").textContent = `${(status.memory_kib / 1024).toFixed(1)} MiB`;
+        byId("memory-caption").textContent = "Resident memory used by the process.";
+      }
+      tickUptime();
+      byId("ndi-version").textContent = status.ndi_version || "Unknown";
+      byId("active-pipeline").textContent = status.active_pipeline
+        ? pipelineNames[status.active_pipeline] : "Idle (no live stream)";
+      byId("renderer-caption").textContent = status.renderer
+        ? `Renderer: ${status.renderer} · setting: ${pipelineNames[status.video_pipeline] || status.video_pipeline}`
+        : "Renderer not detected yet.";
+      const supported = {auto: true, rgb: true, uyvy: status.supports_uyvy, yuv420: status.supports_yuv420};
+      document.querySelectorAll("[data-support]").forEach(badge => {
+        const key = badge.dataset.support;
+        const active = status.active_pipeline === key;
+        badge.textContent = !status.renderer ? "" : active ? "Active" : key === "auto" ? "Recommended"
+          : supported[key] ? "Supported" : "Not supported";
+        badge.className = `badge ${!status.renderer ? "" : active ? "active" : supported[key] ? "ok" : "no"}`;
+      });
+      byId("pipeline-note").textContent = status.pipeline_note
+        || (status.renderer ? `Detected renderer: ${status.renderer}. Unsupported choices fall back to Automatic.` : "Renderer support is detected when the display starts.");
     }
 
     function renderCurrent() {
@@ -229,11 +371,12 @@
     }
 
     function route() {
-      const settings = location.hash === "#settings";
-      byId("settings-page").hidden = !settings;
-      byId("sources-page").hidden = settings;
+      const page = ["#settings", "#system"].includes(location.hash) ? location.hash.slice(1) : "sources";
+      byId("settings-page").hidden = page !== "settings";
+      byId("system-page").hidden = page !== "system";
+      byId("sources-page").hidden = page !== "sources";
       document.querySelectorAll(".nav-link").forEach(link => {
-        const active = link.dataset.page === (settings ? "settings" : "sources");
+        const active = link.dataset.page === page;
         link.classList.toggle("selected", active);
         if (active) link.setAttribute("aria-current", "page");
         else link.removeAttribute("aria-current");
@@ -281,6 +424,21 @@
         byId("idle-upload").disabled = false;
       }
     });
+    byId("pipeline-form").addEventListener("change", () => { pipelineDirty = true; });
+    byId("pipeline-form").addEventListener("submit", event => {
+      event.preventDefault();
+      const choice = document.querySelector('input[name="pipeline"]:checked');
+      if (!choice) { showNotice("Choose a video pipeline.", true); return; }
+      if (send({prefix: "set_video_pipeline", action: "save", video_pipeline: choice.value})) {
+        pendingSettings = "pipeline";
+        pipelineDirty = false;
+      }
+    });
+    byId("restart").addEventListener("click", () => {
+      if (!confirm("Restart NDI Monitor? Video output stops for a few seconds.")) return;
+      if (send({prefix: "restart", action: "restart"})) byId("restart").disabled = true;
+    });
+    setInterval(tickUptime, 1000);
     window.addEventListener("hashchange", route);
     route();
     connect();

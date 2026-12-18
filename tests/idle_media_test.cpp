@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iterator>
 #include <thread>
+#include <atomic>
 
 extern "C" {
 #include <libavutil/cpu.h>
@@ -75,13 +76,29 @@ int main(int argc, char** argv) {
   if (argc >= 5) {
     idle_decoder video(argv[2], "video", true);
     assert(video.next(frame));
-    assert(frame.format == idle_pixel_format::yuv420p && frame.stride == frame.width);
-    assert(frame.pixels.size() == size_t(frame.width) * frame.height +
-           2 * size_t((frame.width + 1) / 2) * ((frame.height + 1) / 2));
+    assert(frame.format == idle_pixel_format::yuv420p && frame.decoded && frame.pixels.empty());
+    assert(frame.planes[0] == frame.decoded->data[0]);
     std::ifstream reference(argv[4], std::ios::binary);
     std::vector<uint8_t> expected((std::istreambuf_iterator<char>(reference)),
                                   std::istreambuf_iterator<char>());
-    assert(!expected.empty() && frame.pixels == expected);
+    assert(!expected.empty());
+    size_t offset = 0;
+    for (int plane = 0; plane < 3; ++plane) {
+      const int width = plane ? (frame.width + 1) / 2 : frame.width;
+      const int height = plane ? (frame.height + 1) / 2 : frame.height;
+      for (int y = 0; y < height; ++y) {
+        assert(offset + width <= expected.size());
+        assert(std::equal(frame.planes[plane] + y * frame.strides[plane],
+                          frame.planes[plane] + y * frame.strides[plane] + width,
+                          expected.begin() + offset));
+        offset += width;
+      }
+    }
+    assert(offset == expected.size());
+    idle_frame retained = frame;
+    assert(video.next(frame));
+    assert(retained.planes[0] == retained.decoded->data[0]);
+    assert(retained.planes[0][0] == expected[0]);
     idle_decoder bgra(argv[2], "video", false);
     assert(bgra.next(frame));
     assert(frame.format == idle_pixel_format::bgra && frame.stride == frame.width * 4);
@@ -99,7 +116,9 @@ int main(int argc, char** argv) {
   try { idle_decoder missing("/no/such/idle-media", "image"); assert(false); }
   catch (const std::runtime_error&) {}
   {
-    idle_media_player player(argv[2], "video", true);
+    std::atomic<int> notifications{0};
+    idle_media_player player(argv[2], "video", true,
+        [](void* data) { ++*static_cast<std::atomic<int>*>(data); }, &notifications);
     int observed = 0;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     double last = -1;
@@ -114,7 +133,7 @@ int main(int argc, char** argv) {
       assert(player.take_error().empty());
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    assert(observed >= 3 && looped);
+    assert(observed >= 3 && looped && notifications > 0);
   }
   std::cout << "Idle image and looping video tests passed\n";
 }

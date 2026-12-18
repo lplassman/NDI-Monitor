@@ -18,7 +18,12 @@ struct monitor_settings {
   std::string saved_source;
   std::string idle_mode = "black";
   std::string idle_file = "";
+  std::string video_pipeline = "auto";
 };
+
+inline bool valid_video_pipeline(const std::string& pipeline) {
+  return pipeline == "auto" || pipeline == "uyvy" || pipeline == "yuv420" || pipeline == "rgb";
+}
 
 inline bool valid_idle_settings(const monitor_settings& settings) {
   if (settings.idle_mode == "black") return settings.idle_file.empty();
@@ -53,11 +58,12 @@ inline std::string setting_string(const std::string& json, const char* path) {
 inline void write_settings(const std::string& path, const monitor_settings& settings) {
   if (!valid_setting_string(settings.receiver_id, 255, false) ||
       !valid_setting_string(settings.saved_source, 1024, true) ||
-      !valid_idle_settings(settings))
-    throw std::runtime_error("Invalid receiver ID, saved source or idle output");
-  char* json = mjson_aprintf("{\"receiver_id\":%Q,\"saved_source\":%Q,\"idle_mode\":%Q,\"idle_file\":%Q}\n",
+      !valid_idle_settings(settings) || !valid_video_pipeline(settings.video_pipeline))
+    throw std::runtime_error("Invalid receiver ID, saved source, idle output or video pipeline");
+  char* json = mjson_aprintf("{\"receiver_id\":%Q,\"saved_source\":%Q,\"idle_mode\":%Q,\"idle_file\":%Q,\"video_pipeline\":%Q}\n",
                              settings.receiver_id.c_str(), settings.saved_source.c_str(),
-                             settings.idle_mode.c_str(), settings.idle_file.c_str());
+                             settings.idle_mode.c_str(), settings.idle_file.c_str(),
+                             settings.video_pipeline.c_str());
   if (!json) throw std::runtime_error("Cannot encode settings");
   std::string encoded(json);
   free(json);
@@ -115,10 +121,12 @@ inline monitor_settings load_settings(const std::string& path, const std::string
     settings.idle_mode = setting_string(json, "$.idle_mode");
     settings.idle_file = setting_string(json, "$.idle_file");
   }
+  if (mjson_find(json.c_str(), static_cast<int>(json.size()), "$.video_pipeline", nullptr, nullptr))
+    settings.video_pipeline = setting_string(json, "$.video_pipeline");
   if (!valid_setting_string(settings.receiver_id, 255, false) ||
       !valid_setting_string(settings.saved_source, 1024, true) ||
-      !valid_idle_settings(settings))
-    throw std::runtime_error("Invalid receiver ID, saved source or idle output in settings");
+      !valid_idle_settings(settings) || !valid_video_pipeline(settings.video_pipeline))
+    throw std::runtime_error("Invalid receiver ID, saved source, idle output or video pipeline in settings");
   return settings;
 }
 

@@ -23,11 +23,16 @@ int main() {
   write_settings(path, changed);
   restored = load_settings(path);
   assert(restored.idle_mode == "video" && restored.idle_file == changed.idle_file);
+  assert(restored.video_pipeline == "auto");
+  changed.video_pipeline = "yuv420";
+  write_settings(path, changed);
+  assert(load_settings(path).video_pipeline == "yuv420");
 
   for (const monitor_settings& invalid : {monitor_settings{"", "source"},
                                          monitor_settings{"receiver\nbad", ""},
                                          monitor_settings{"receiver", std::string(1025, 'x')},
-                                         monitor_settings{"receiver", "", "image", "../bad"}}) {
+                                         monitor_settings{"receiver", "", "image", "../bad"},
+                                         monitor_settings{"receiver", "", "black", "", "vulkan"}}) {
     try { write_settings(path, invalid); assert(false); }
     catch (const std::runtime_error&) {}
     restored = load_settings(path);
@@ -40,7 +45,8 @@ int main() {
   for (const char* invalid : {"{\"receiver_id\":\"ok\"}", "{\"receiver_id\":\"ok\",\"saved_source\":\"bad\\u0000x\"}",
                               "{\"receiver_id\":\"ok\",\"saved_source\":\"\"} trailing",
                               "{\"receiver_id\":\"ok\",\"saved_source\":\"\",\"idle_mode\":\"video\"}",
-                              "{\"receiver_id\":\"ok\",\"saved_source\":\"\",\"idle_mode\":\"video\",\"idle_file\":\"../escape\"}"}) {
+                              "{\"receiver_id\":\"ok\",\"saved_source\":\"\",\"idle_mode\":\"video\",\"idle_file\":\"../escape\"}",
+                              "{\"receiver_id\":\"ok\",\"saved_source\":\"\",\"video_pipeline\":\"bogus\"}"}) {
     std::ofstream file(path);
     file << invalid;
     file.close();
@@ -52,7 +58,8 @@ int main() {
     file << "{\"receiver_id\":\"old\",\"saved_source\":\"old source\"}";
   }
   restored = load_settings(path);
-  assert(restored.idle_mode == "black" && restored.saved_source == "old source");
+  assert(restored.idle_mode == "black" && restored.saved_source == "old source" &&
+         restored.video_pipeline == "auto");
   assert(unlink(path.c_str()) == 0);
   restored = load_settings(path, "Legacy source");
   assert(restored.saved_source == "Legacy source");

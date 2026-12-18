@@ -14,6 +14,7 @@
 #include <math.h>
 #include <signal.h>
 #include <ctime>
+#include <sys/resource.h>
 #include <atomic>
 #include <unistd.h>
 #include <fstream> //for reading and writing preset file
@@ -23,7 +24,6 @@
 #include <vector>
 #include <mutex>
 #include <climits>
-#include "framebuffer.h"
 #include "gpu_output.h"
 
 #include <getopt.h> 
@@ -34,6 +34,9 @@
 #include "idle_media.h"
 
 #include <Processing.NDI.Lib.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 NDIlib_find_create_t NDI_find_create_desc; /* Default settings for NDI find */
 NDIlib_find_instance_t pNDI_find;
@@ -43,9 +46,12 @@ struct mg_mgr mgr;
 //Function Definitions
 std::string convertToString(char* a);
 
-static std::string framebuffer_path = "/dev/fb0";
-static bool framebuffer_selected = false;
 static volatile sig_atomic_t stopping = 0;
+static mg_connection* display_wakeup = nullptr;
+
+static void wake_display(void*) {
+  if (display_wakeup) mg_mgr_wakeup(display_wakeup);
+}
 struct discovered_source {
   std::string name;
   std::string url;
@@ -56,6 +62,85 @@ static monitor_settings app_settings;
 static bool restore_pending = false;
 static bool restore_on_failure = false;
 
+struct renderer_status {
+  std::string name;
+  bool uyvy = false, yuv420 = false;
+  std::string active_pipeline, note;
+};
+static renderer_status video_renderer;
+
+// One SDL display for the life of the process. Recreating the KMS/DRM device,
+// EGL context and renderer on every stream/idle switch leaks driver memory.
+static std::unique_ptr<gpu_output> display_output;
+
+static void record_renderer(const gpu_output& output);
+
+static gpu_output& shared_display() {
+  if (!display_output) {
+    display_output.reset(new gpu_output());
+    record_renderer(*display_output);
+  }
+  display_output->discard_frame();
+  return *display_output;
+}
+
+static void record_renderer(const gpu_output& output) {
+  video_renderer.name = output.renderer_name();
+  video_renderer.uyvy = output.supports_uyvy();
+  video_renderer.yuv420 = output.supports_yuv420();
+}
+
+// Returns "uyvy", "yuv420" or "rgb". Unsupported requests fall back to the
+// automatic choice and explain why in `note`.
+static std::string resolve_video_pipeline(const std::string& requested, bool uyvy, bool yuv420,
+                                          std::string& note) {
+  const std::string automatic = uyvy ? "uyvy" : yuv420 ? "yuv420" : "rgb";
+  note.clear();
+  if (requested == "rgb" || (requested == "uyvy" && uyvy) || (requested == "yuv420" && yuv420))
+    return requested;
+  if (requested != "auto")
+    note = "The renderer does not support the " + requested + " pipeline; using " + automatic;
+  return automatic;
+}
+
+static const char* video_pipeline_description(const std::string& pipeline) {
+  if (pipeline == "uyvy") return "native SDL UYVY";
+  if (pipeline == "yuv420") return "UYVY to GPU YUV 4:2:0";
+  return "SDK RGB";
+}
+
+
+// One NDI receiver for the life of the process, reconnected to each selected
+// source. It is recreated only when a setting fixed at creation changes.
+struct shared_receiver {
+  NDIlib_recv_instance_t instance = nullptr;
+  std::string name;
+  NDIlib_recv_color_format_e color_format = NDIlib_recv_color_format_UYVY_BGRA;
+};
+static shared_receiver ndi_receiver;
+
+static void release_receiver() {
+  if (ndi_receiver.instance) NDIlib_recv_destroy(ndi_receiver.instance);
+  ndi_receiver = shared_receiver{};
+}
+
+static NDIlib_recv_instance_t acquire_receiver(NDIlib_recv_color_format_e color_format) {
+  if (ndi_receiver.instance &&
+      (ndi_receiver.name != app_settings.receiver_id || ndi_receiver.color_format != color_format))
+    release_receiver();
+  if (!ndi_receiver.instance) {
+    NDIlib_recv_create_v3_t settings = {};
+    settings.color_format = color_format;
+    settings.bandwidth = NDIlib_recv_bandwidth_highest;
+    settings.allow_video_fields = false;
+    settings.p_ndi_recv_name = app_settings.receiver_id.empty() ? nullptr : app_settings.receiver_id.c_str();
+    ndi_receiver.instance = NDIlib_recv_create_v3(&settings);
+    if (!ndi_receiver.instance) throw std::runtime_error("Cannot create NDI receiver");
+    ndi_receiver.name = app_settings.receiver_id;
+    ndi_receiver.color_format = color_format;
+  }
+  return ndi_receiver.instance;
+}
 
 struct monitor {
  monitor(const char* source, const char* url = nullptr); //constructor
@@ -63,148 +148,173 @@ struct monitor {
  bool failed() const { return m_failed; }
  void present_pending();
  private:	
- void receive();
- std::unique_ptr<framebuffer> m_framebuffer;
- std::unique_ptr<gpu_output> m_gpu_output;
- std::mutex m_frame_mutex;
- std::vector<uint8_t> m_pending_pixels;
- int m_pending_width = 0;
- int m_pending_height = 0;
- int m_pending_stride = 0;
- Uint32 m_pending_format = SDL_PIXELFORMAT_UNKNOWN;
- double m_pending_aspect = 0;
-	NDIlib_recv_instance_t m_pNDI_recv; // Create the receiver
-	std::atomic<bool> m_exit;	// Are we ready to exit
-  std::atomic<bool> m_failed{false};
-  std::thread m_thread;
+ gpu_output* m_gpu_output = nullptr;
+ NDIlib_recv_instance_t m_pNDI_recv = nullptr;
+ NDIlib_framesync_instance_t m_framesync = nullptr;
+ bool m_failed = false;
+ int64_t m_received_base = 0, m_dropped_base = 0;
+ int64_t m_timestamp = NDIlib_recv_timestamp_undefined;
+ int m_width = 0, m_height = 0;
+ NDIlib_FourCC_video_type_e m_format = NDIlib_FourCC_video_type_UYVY;
+ double m_aspect = 0;
+ std::chrono::steady_clock::time_point m_report_time = std::chrono::steady_clock::now();
+ double m_capture_ms = 0, m_upload_ms = 0, m_present_ms = 0;
+ unsigned m_uploads = 0, m_presents = 0;
+ double m_cpu_time = 0, m_display_cpu_time = 0;
 };
 
+static double process_cpu_time() {
+  rusage usage = {};
+  if (getrusage(RUSAGE_SELF, &usage) != 0)
+    throw std::runtime_error(std::string("Cannot measure process CPU usage: ") + strerror(errno));
+  return usage.ru_utime.tv_sec + usage.ru_stime.tv_sec +
+      (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000000.0;
+}
+
+static double thread_cpu_time() {
+  timespec now = {};
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0)
+    throw std::runtime_error(std::string("Cannot measure display CPU usage: ") + strerror(errno));
+  return now.tv_sec + now.tv_nsec / 1000000000.0;
+}
 
 
 
 //Constructor
-monitor::monitor(const char* source, const char* url)
-    : m_pNDI_recv(NULL), m_exit(false) {
-  if (framebuffer_selected)
-    m_framebuffer.reset(new framebuffer(framebuffer_path.c_str()));
-  else
-    m_gpu_output.reset(new gpu_output());
+monitor::monitor(const char* source, const char* url) {
+  m_cpu_time = process_cpu_time();
+  m_display_cpu_time = thread_cpu_time();
+  m_gpu_output = &shared_display();
   printf("Starting Monitor for %s\n", source);
-  NDIlib_recv_create_v3_t settings = {};
-  settings.source_to_connect_to.p_ndi_name = source;
-  settings.source_to_connect_to.p_url_address = url;
-  settings.color_format = m_gpu_output ? NDIlib_recv_color_format_UYVY_BGRA
-                                       : NDIlib_recv_color_format_BGRX_BGRA;
-  settings.bandwidth = NDIlib_recv_bandwidth_highest;
-  settings.allow_video_fields = false;
-  settings.p_ndi_recv_name = app_settings.receiver_id.empty() ? nullptr : app_settings.receiver_id.c_str();
-  m_pNDI_recv = NDIlib_recv_create_v3(&settings);
-  if (!m_pNDI_recv) throw std::runtime_error("Cannot create NDI receiver");
-  try {
-    m_thread = std::thread(&monitor::receive, this);
-  } catch (...) {
-    NDIlib_recv_destroy(m_pNDI_recv);
-    throw;
+  std::string note;
+  const std::string pipeline = resolve_video_pipeline(
+      app_settings.video_pipeline, m_gpu_output->supports_uyvy(), m_gpu_output->supports_yuv420(), note);
+  if (!note.empty()) fprintf(stderr, "NDI video: %s\n", note.c_str());
+  m_gpu_output->set_uyvy_to_yuv420(pipeline == "yuv420");
+  printf("NDI video: %s (%s setting), display-paced frame synchronization\n",
+         video_pipeline_description(pipeline), app_settings.video_pipeline.c_str());
+  fflush(stdout);
+  m_pNDI_recv = acquire_receiver(pipeline == "rgb" ? NDIlib_recv_color_format_BGRX_BGRA
+                                                   : NDIlib_recv_color_format_UYVY_BGRA);
+  // A fresh frame synchronizer per stream never holds the previous source's
+  // last frame. It is attached before connecting so no frames queue without it.
+  m_framesync = NDIlib_framesync_create(m_pNDI_recv);
+  if (!m_framesync) {
+    release_receiver();
+    throw std::runtime_error("Cannot create NDI frame synchronizer");
   }
-}
-
-void monitor::receive() {
-  while (!m_exit) {
-    NDIlib_video_frame_v2_t video = {};
-    const auto type = NDIlib_recv_capture_v3(m_pNDI_recv, &video, nullptr, nullptr, 100);
-    if (type == NDIlib_frame_type_video) {
-      try {
-        if (m_gpu_output) {
-          const bool uyvy = video.FourCC == NDIlib_FourCC_video_type_UYVY;
-          if (!uyvy && video.FourCC != NDIlib_FourCC_video_type_BGRA &&
-              video.FourCC != NDIlib_FourCC_video_type_BGRX)
-            throw std::runtime_error("NDI receiver returned an unsupported pixel format");
-          const int bytes_per_pixel = uyvy ? 2 : 4;
-          if (!video.p_data || video.xres <= 0 || video.yres <= 0 ||
-              (uyvy && video.xres % 2 != 0) ||
-              video.xres > INT_MAX / bytes_per_pixel ||
-              int64_t(video.line_stride_in_bytes) < int64_t(video.xres) * bytes_per_pixel) {
-            throw std::runtime_error("Invalid NDI video frame");
-          }
-          const size_t row_bytes = size_t(video.xres) * bytes_per_pixel;
-          if (size_t(video.yres) > SIZE_MAX / row_bytes ||
-              uint64_t(video.yres - 1) * uint64_t(video.line_stride_in_bytes) +
-                  row_bytes > SIZE_MAX)
-            throw std::runtime_error("NDI video frame is too large");
-          std::vector<uint8_t> frame(row_bytes * size_t(video.yres));
-          for (int y = 0; y < video.yres; ++y) {
-            std::memcpy(frame.data() + size_t(y) * row_bytes,
-                        video.p_data + size_t(y) * video.line_stride_in_bytes,
-                        row_bytes);
-          }
-          std::lock_guard<std::mutex> lock(m_frame_mutex);
-          m_pending_pixels.swap(frame);
-          m_pending_width = video.xres;
-          m_pending_height = video.yres;
-          m_pending_stride = static_cast<int>(row_bytes);
-          m_pending_format = uyvy ? SDL_PIXELFORMAT_UYVY : SDL_PIXELFORMAT_BGRA32;
-          m_pending_aspect = video.picture_aspect_ratio;
-        } else
-        {
-          if (video.FourCC != NDIlib_FourCC_video_type_BGRX &&
-              video.FourCC != NDIlib_FourCC_video_type_BGRA)
-            throw std::runtime_error("NDI receiver returned an unsupported pixel format");
-          m_framebuffer->render(video.p_data, video.xres, video.yres,
-                                video.line_stride_in_bytes, video.picture_aspect_ratio);
-        }
-      } catch (const std::exception& error) {
-        fprintf(stderr, "Monitor: %s\n", error.what());
-        m_failed = true;
-      }
-      NDIlib_recv_free_video_v2(m_pNDI_recv, &video);
-      if (m_failed) break;
-    } else if (type == NDIlib_frame_type_error) {
-      fprintf(stderr, "NDI receiver capture failed\n");
-      m_failed = true;
-      break;
-    }
-  }
+  NDIlib_recv_performance_t total = {}, dropped = {};
+  NDIlib_recv_get_performance(m_pNDI_recv, &total, &dropped);
+  m_received_base = total.video_frames;
+  m_dropped_base = dropped.video_frames;
+  NDIlib_source_t selected = {};
+  selected.p_ndi_name = source;
+  selected.p_url_address = url;
+  NDIlib_recv_connect(m_pNDI_recv, &selected);
+  video_renderer.active_pipeline = pipeline;
+  video_renderer.note = note;
 }
 
 void monitor::present_pending() {
-  if (!m_gpu_output) return;
-  std::vector<uint8_t> pixels;
-  int width;
-  int height;
-  int stride;
-  Uint32 format;
-  double aspect;
-  {
-    std::lock_guard<std::mutex> lock(m_frame_mutex);
-    if (m_pending_pixels.empty()) return;
-    pixels.swap(m_pending_pixels);
-    width = m_pending_width;
-    height = m_pending_height;
-    stride = m_pending_stride;
-    format = m_pending_format;
-    aspect = m_pending_aspect;
-  }
+  NDIlib_video_frame_v2_t video = {};
+  const auto capture_start = std::chrono::steady_clock::now();
+  NDIlib_framesync_capture_video(m_framesync, &video, NDIlib_frame_format_type_progressive);
+  m_capture_ms = std::max(m_capture_ms, std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - capture_start).count());
   try {
-    m_gpu_output->render(pixels.data(), width, height, stride, format, aspect);
+    if (video.p_data) {
+      const bool uyvy = video.FourCC == NDIlib_FourCC_video_type_UYVY;
+      if (!uyvy && video.FourCC != NDIlib_FourCC_video_type_BGRA &&
+          video.FourCC != NDIlib_FourCC_video_type_BGRX)
+        throw std::runtime_error("NDI receiver returned an unsupported pixel format");
+      const int bytes_per_pixel = uyvy ? 2 : 4;
+      if (video.xres <= 0 || video.yres <= 0 ||
+          (uyvy && video.xres % 2 != 0) ||
+          video.xres > INT_MAX / bytes_per_pixel ||
+          int64_t(video.line_stride_in_bytes) < int64_t(video.xres) * bytes_per_pixel) {
+        throw std::runtime_error("Invalid NDI video frame");
+      }
+      const size_t row_bytes = size_t(video.xres) * bytes_per_pixel;
+      if (size_t(video.yres) > SIZE_MAX / row_bytes ||
+          uint64_t(video.yres - 1) * uint64_t(video.line_stride_in_bytes) +
+              row_bytes > SIZE_MAX)
+        throw std::runtime_error("NDI video frame is too large");
+      const bool repeated = video.timestamp > 0 && video.timestamp != NDIlib_recv_timestamp_undefined &&
+          video.timestamp == m_timestamp && video.xres == m_width &&
+          video.yres == m_height && video.FourCC == m_format;
+      if (!repeated) {
+        const auto start = std::chrono::steady_clock::now();
+        m_gpu_output->upload(video.p_data, video.xres, video.yres, video.line_stride_in_bytes,
+                             uyvy ? SDL_PIXELFORMAT_UYVY : SDL_PIXELFORMAT_BGRA32);
+        m_upload_ms = std::max(m_upload_ms, std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count());
+        ++m_uploads;
+        m_timestamp = video.timestamp;
+        m_width = video.xres;
+        m_height = video.yres;
+        m_format = video.FourCC;
+      }
+      m_aspect = video.picture_aspect_ratio;
+    } else if (video.xres || video.yres) {
+      throw std::runtime_error("Invalid NDI video frame");
+    }
+  } catch (const std::exception& error) {
+    fprintf(stderr, "Monitor: %s\n", error.what());
+    m_failed = true;
+  }
+  NDIlib_framesync_free_video(m_framesync, &video);
+  if (m_failed) return;
+  try {
+    const auto start = std::chrono::steady_clock::now();
+    m_gpu_output->present(m_aspect);
+    m_present_ms = std::max(m_present_ms, std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count());
+    ++m_presents;
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(now - m_report_time).count();
+    if (elapsed >= 5) {
+      NDIlib_recv_performance_t total = {}, dropped = {};
+      NDIlib_recv_get_performance(m_pNDI_recv, &total, &dropped);
+      const double cpu_time = process_cpu_time();
+      const double display_cpu_time = thread_cpu_time();
+      printf("Video: %.1f uploads/s, %.1f presents/s, max capture %.2f ms, max upload %.2f ms, "
+             "max present %.2f ms (includes vsync), SDK received %lld, dropped %lld, "
+             "CPU %.1f%% (display thread %.1f%%)\n",
+             m_uploads / elapsed, m_presents / elapsed, m_capture_ms, m_upload_ms, m_present_ms,
+             static_cast<long long>(total.video_frames - m_received_base),
+             static_cast<long long>(dropped.video_frames - m_dropped_base),
+             100 * (cpu_time - m_cpu_time) / elapsed,
+             100 * (display_cpu_time - m_display_cpu_time) / elapsed);
+      fflush(stdout);
+      m_cpu_time = cpu_time;
+      m_display_cpu_time = display_cpu_time;
+      m_report_time = now;
+      m_uploads = m_presents = 0;
+      m_capture_ms = m_upload_ms = m_present_ms = 0;
+    }
   } catch (const std::exception& error) {
     fprintf(stderr, "Monitor: %s\n", error.what());
     m_failed = true;
   }
 }
 
-// Destructor
-monitor::~monitor(void){	// Wait for the thread to exit
-	m_exit = true;
-  if (m_thread.joinable()) m_thread.join();
-  NDIlib_recv_destroy(m_pNDI_recv);
-  if (m_framebuffer) m_framebuffer->clear();
-  if (m_gpu_output) m_gpu_output->clear();
+monitor::~monitor(void){
+  video_renderer.active_pipeline.clear();
+  video_renderer.note.clear();
+  NDIlib_recv_connect(m_pNDI_recv, nullptr);
+  NDIlib_framesync_destroy(m_framesync);
+  try {
+    m_gpu_output->clear();
+  } catch (const std::exception& error) {
+    fprintf(stderr, "Monitor shutdown: %s\n", error.what());
+  }
 }
 
 
 static const int no_monitors = 1; //max number of monitor instances
 monitor* p_monitors[no_monitors] = { 0 };
 std::string ndi_running_name[no_monitors] = { "" };
+std::string ndi_running_url[no_monitors] = { "" };
 
 static std::string idle_error;
 
@@ -216,16 +326,15 @@ static std::string installation_path(const std::string& filename) {
 class idle_output {
  public:
   idle_output() {
-    if (framebuffer_selected) framebuffer_.reset(new framebuffer(framebuffer_path.c_str()));
-    else gpu_.reset(new gpu_output());
+    gpu_ = &shared_display();
     black();
     idle_error.clear();
     if (app_settings.idle_mode != "black") {
       try {
-        const bool planar = gpu_ && gpu_->supports_yuv420();
-        if (app_settings.idle_mode == "video" && gpu_ && !planar)
+        const bool planar = gpu_->supports_yuv420();
+        if (app_settings.idle_mode == "video" && !planar)
           fprintf(stderr, "GPU renderer does not advertise planar YUV; idle video uses CPU color conversion\n");
-        media_.reset(new idle_media_player(installation_path(app_settings.idle_file), app_settings.idle_mode, planar));
+        media_.reset(new idle_media_player(installation_path(app_settings.idle_file), app_settings.idle_mode, planar, wake_display, nullptr));
         present();
       } catch (const std::exception& error) {
         idle_error = error.what();
@@ -249,8 +358,9 @@ class idle_output {
         SDL_YUV_CONVERSION_MODE mode = SDL_YUV_CONVERSION_BT601;
         if (frame.colorspace == idle_yuv_colorspace::bt709) mode = SDL_YUV_CONVERSION_BT709;
         else if (frame.colorspace == idle_yuv_colorspace::full_range) mode = SDL_YUV_CONVERSION_JPEG;
-        gpu_->render(frame.pixels.data(), frame.width, frame.height, frame.stride,
-                     SDL_PIXELFORMAT_IYUV, frame.aspect, mode);
+        gpu_->render(frame.planes[0], frame.width, frame.height, frame.strides[0],
+                     SDL_PIXELFORMAT_IYUV, frame.aspect, mode,
+                     frame.planes[1], frame.strides[1], frame.planes[2], frame.strides[2]);
       } else {
         render(frame.pixels.data(), frame.width, frame.height, frame.stride, frame.aspect);
       }
@@ -262,11 +372,9 @@ class idle_output {
     render(pixel, 1, 1, 4, 1);
   }
   void render(const uint8_t* pixels, int width, int height, int stride, double aspect) {
-    if (gpu_) gpu_->render(pixels, width, height, stride, SDL_PIXELFORMAT_BGRA32, aspect);
-    else framebuffer_->render(pixels, width, height, stride, aspect);
+    gpu_->render(pixels, width, height, stride, SDL_PIXELFORMAT_BGRA32, aspect);
   }
-  std::unique_ptr<framebuffer> framebuffer_;
-  std::unique_ptr<gpu_output> gpu_;
+  gpu_output* gpu_ = nullptr;
   std::unique_ptr<idle_media_player> media_;
 };
 
@@ -283,9 +391,9 @@ static void report_error(struct mg_connection* c, const char* message) {
 
 static void send_settings(struct mg_connection* c) {
   char* json = mjson_aprintf(
-      "{\"prefix\":\"settings\",\"action\":\"display\",\"receiver_id\":%Q,\"saved_source\":%Q,\"idle_mode\":%Q,\"idle_error\":%Q}",
+      "{\"prefix\":\"settings\",\"action\":\"display\",\"receiver_id\":%Q,\"saved_source\":%Q,\"idle_mode\":%Q,\"idle_error\":%Q,\"video_pipeline\":%Q}",
       app_settings.receiver_id.c_str(), app_settings.saved_source.c_str(),
-      app_settings.idle_mode.c_str(), idle_error.c_str());
+      app_settings.idle_mode.c_str(), idle_error.c_str(), app_settings.video_pipeline.c_str());
   if (!json) {
     report_error(c, "Cannot encode settings");
     return;
@@ -297,6 +405,119 @@ static void send_settings(struct mg_connection* c) {
 static void broadcast_settings() {
   for (struct mg_connection* client = mgr.conns; client; client = client->next)
     if (client->label[0] == 'W') send_settings(client);
+}
+
+static const auto process_start = std::chrono::steady_clock::now();
+static bool restart_requested = false;
+
+struct cpu_usage {
+  std::chrono::steady_clock::time_point time;
+  double process_time = 0;
+  bool has_system = false;
+  unsigned long long system_total = 0, system_idle = 0;
+  double process_percent = 0;
+  double system_percent = -1;
+};
+static cpu_usage cpu_status;
+
+static bool read_system_cpu(unsigned long long& total, unsigned long long& idle) {
+  FILE* file = fopen("/proc/stat", "r");
+  if (!file) return false;
+  unsigned long long v[8] = {};
+  const int fields = fscanf(file, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
+                            &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+  fclose(file);
+  if (fields < 4) return false;
+  total = 0;
+  for (int i = 0; i < fields; ++i) total += v[i];
+  idle = v[3] + (fields > 4 ? v[4] : 0);
+  return true;
+}
+
+static void sample_cpu_usage() {
+  cpu_usage now;
+  now.time = std::chrono::steady_clock::now();
+  try {
+    now.process_time = process_cpu_time();
+  } catch (const std::exception& error) {
+    fprintf(stderr, "%s\n", error.what());
+    return;
+  }
+  now.has_system = read_system_cpu(now.system_total, now.system_idle);
+  now.process_percent = cpu_status.process_percent;
+  now.system_percent = cpu_status.system_percent;
+  if (cpu_status.time.time_since_epoch().count()) {
+    const double elapsed = std::chrono::duration<double>(now.time - cpu_status.time).count();
+    if (elapsed > 0)
+      now.process_percent = std::max(0.0, 100 * (now.process_time - cpu_status.process_time) / elapsed);
+    if (now.has_system && cpu_status.has_system && now.system_total > cpu_status.system_total) {
+      const double total = double(now.system_total - cpu_status.system_total);
+      const double idle = double(now.system_idle - cpu_status.system_idle);
+      now.system_percent = std::min(100.0, std::max(0.0, 100 * (1 - idle / total)));
+    } else if (!now.has_system) {
+      now.system_percent = -1;
+    }
+  }
+  cpu_status = now;
+}
+
+// Resident memory in KiB from /proc/self/statm, or -1 when unavailable.
+static long read_resident_kib() {
+  FILE* file = fopen("/proc/self/statm", "r");
+  if (!file) return -1;
+  unsigned long size = 0, resident = 0;
+  const int fields = fscanf(file, "%lu %lu", &size, &resident);
+  fclose(file);
+  const long page = sysconf(_SC_PAGESIZE);
+  if (fields != 2 || page <= 0) return -1;
+  return static_cast<long>(resident * (static_cast<unsigned long>(page) / 1024));
+}
+
+// Stream and idle players free their buffers on every switch, but glibc keeps
+// freed memory in per-thread arenas and the heap. Return it to the system so
+// resident memory does not ratchet up with each switch.
+static void release_free_memory(const char* reason) {
+#if defined(__GLIBC__)
+  malloc_trim(0);
+#endif
+  const long resident = read_resident_kib();
+  if (resident >= 0) {
+    printf("Memory after %s: %.1f MiB resident\n", reason, resident / 1024.0);
+    fflush(stdout);
+  }
+}
+
+static void send_status(struct mg_connection* c) {
+  const long uptime = static_cast<long>(std::chrono::duration_cast<std::chrono::seconds>(
+      std::chrono::steady_clock::now() - process_start).count());
+  const long cores = sysconf(_SC_NPROCESSORS_ONLN);
+  char system_cpu[32] = "null";
+  if (cpu_status.system_percent >= 0)
+    snprintf(system_cpu, sizeof(system_cpu), "%.1f", cpu_status.system_percent);
+  char memory[32] = "null";
+  const long resident = read_resident_kib();
+  if (resident >= 0) snprintf(memory, sizeof(memory), "%ld", resident);
+  const char* version = NDIlib_version();
+  char* json = mjson_aprintf(
+      "{\"prefix\":\"status\",\"action\":\"display\",\"cpu_process\":%.*g,\"cpu_system\":%s,"
+      "\"memory_kib\":%s,\"cpu_cores\":%ld,\"uptime\":%ld,\"ndi_version\":%Q,\"renderer\":%Q,"
+      "\"supports_uyvy\":%B,\"supports_yuv420\":%B,\"video_pipeline\":%Q,"
+      "\"active_pipeline\":%Q,\"pipeline_note\":%Q}",
+      4, cpu_status.process_percent, system_cpu, memory, cores > 0 ? cores : 1L, uptime,
+      version ? version : "", video_renderer.name.c_str(), video_renderer.uyvy,
+      video_renderer.yuv420, app_settings.video_pipeline.c_str(),
+      video_renderer.active_pipeline.c_str(), video_renderer.note.c_str());
+  if (!json) {
+    report_error(c, "Cannot encode status");
+    return;
+  }
+  mg_ws_send(c, json, strlen(json), WEBSOCKET_OP_TEXT);
+  free(json);
+}
+
+static void broadcast_status() {
+  for (struct mg_connection* client = mgr.conns; client; client = client->next)
+    if (client->label[0] == 'W') send_status(client);
 }
 
 static std::string json_string(const std::string& value) {
@@ -317,6 +538,7 @@ static void restore_saved_source() {
         idle_display.reset();
         std::unique_ptr<monitor> instance(new monitor(sources[i].p_ndi_name, sources[i].p_url_address));
         ndi_running_name[0] = app_settings.saved_source;
+        ndi_running_url[0] = sources[i].p_url_address ? sources[i].p_url_address : "";
         p_monitors[0] = instance.release();
         restore_pending = false;
         restore_on_failure = true;
@@ -411,7 +633,7 @@ static void process_idle_upload(mg_connection* c, mg_http_message* hm, bool part
     int close_result = fclose(upload->file);
     upload->file = nullptr;
     if (close_result != 0) throw std::runtime_error("Cannot close uploaded media");
-    idle_decoder decoder(upload->path, upload->mode, !framebuffer_selected);
+    idle_decoder decoder(upload->path, upload->mode, true);
     idle_frame frame;
     if (!decoder.next(frame)) throw std::runtime_error("Uploaded media contains no decodable frame");
     if (upload->mode == "video") decoder.rewind();
@@ -479,6 +701,44 @@ static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data){
     std::string action_string = convertToString(action_buf);
     if (prefix_string == "get_settings" && action_string == "get") {
       send_settings(c);
+    }
+    if (prefix_string == "get_status" && action_string == "get") {
+      send_status(c);
+    }
+    if (prefix_string == "restart" && action_string == "restart") {
+      fprintf(stderr, "Restart requested from the web interface\n");
+      restart_requested = true;
+      const char* restarting = "{\"prefix\":\"restarting\",\"action\":\"display\"}";
+      for (struct mg_connection* client = mgr.conns; client; client = client->next)
+        if (client->label[0] == 'W') mg_ws_send(client, restarting, strlen(restarting), WEBSOCKET_OP_TEXT);
+    }
+    if (prefix_string == "set_video_pipeline" && action_string == "save") {
+      try {
+        monitor_settings updated = app_settings;
+        updated.video_pipeline = setting_string(std::string(wm->data.ptr, wm->data.len), "$.video_pipeline");
+        if (!valid_video_pipeline(updated.video_pipeline))
+          throw std::runtime_error("Choose auto, uyvy, yuv420 or rgb");
+        write_settings(settings_path, updated);
+        app_settings = updated;
+        for (uint32_t i = 0; i < no_monitors; ++i) {
+          if (!p_monitors[i]) continue;
+          const std::string name = ndi_running_name[i], url = ndi_running_url[i];
+          delete p_monitors[i];
+          p_monitors[i] = nullptr;
+          try {
+            p_monitors[i] = new monitor(name.c_str(), url.empty() ? nullptr : url.c_str());
+          } catch (const std::exception& error) {
+            ndi_running_name[i].clear();
+            ndi_running_url[i].clear();
+            report_error(c, (std::string("Cannot restart monitor: ") + error.what()).c_str());
+          }
+        }
+        send_settings(c);
+        broadcast_settings();
+        broadcast_status();
+      } catch (const std::exception& error) {
+        report_error(c, error.what());
+      }
     }
     if (prefix_string == "set_receiver_id" && action_string == "save") {
       try {
@@ -640,6 +900,7 @@ static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data){
         std::unique_ptr<monitor> instance(new monitor(
             source.name.c_str(), source.url.empty() ? nullptr : source.url.c_str()));
         ndi_running_name[monitor_id] = ndi_string;
+        ndi_running_url[monitor_id] = source.url;
         p_monitors[monitor_id] = instance.release();
         restore_pending = false;
         restore_on_failure = false;
@@ -660,6 +921,7 @@ static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data){
      delete p_monitors[source_id]; //delete receiver
      p_monitors[source_id] = nullptr;
      ndi_running_name[source_id] = ""; //update the running receiver
+     ndi_running_url[source_id].clear();
      restore_pending = false;
      restore_on_failure = false;
     }
@@ -688,17 +950,15 @@ static void usage(FILE *fp, const char* program){
                  "Version 1.0\n"
                  "Options:\n"
                  "-h | --help          Print this message\n"
-                 "-f | --framebuffer   Use fbdev output (default /dev/fb0)\n"
                  "",
                  program);
 }
 
-static const char short_options[] = "hf:";
+static const char short_options[] = "h";
 
 static const struct option
 long_options[] = {
         { "help",   no_argument,       NULL, 'h' },
-        { "framebuffer", required_argument, NULL, 'f' },
         { 0, 0, 0, 0 }
 };
 
@@ -737,10 +997,6 @@ int main (int argc, char *argv[]){
     case 'h':
      usage(stdout, argv[0]);
      exit(EXIT_SUCCESS);          
-    case 'f':
-     framebuffer_path = optarg;
-     framebuffer_selected = true;
-     break;
     default:
      usage(stderr, argv[0]);
      exit(EXIT_FAILURE);
@@ -772,11 +1028,27 @@ int main (int argc, char *argv[]){
   signal(SIGTERM, [](int) { stopping = 1; });
 
   mg_mgr_init(&mgr);
+  display_wakeup = mg_mkpipe(&mgr, nullptr, nullptr);
+  if (!display_wakeup) {
+    fprintf(stderr, "Cannot create display wakeup pipe\n");
+    mg_mgr_free(&mgr);
+    NDIlib_find_destroy(pNDI_find);
+    NDIlib_destroy();
+    return EXIT_FAILURE;
+  }
   const bool listening = mg_http_listen(&mgr, "http://0.0.0.0:80", fn, NULL) != nullptr;
   if (!listening) fprintf(stderr, "Cannot listen on port 80\n");
   bool display_failed = false;
   auto next_restore = std::chrono::steady_clock::now();
-  while (listening && !stopping) {
+  sample_cpu_usage();
+  auto next_status = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  bool was_streaming = false;
+  while (listening && !stopping && !restart_requested) {
+   const bool streaming = p_monitors[0] != nullptr;
+   if (streaming != was_streaming) {
+    release_free_memory(streaming ? "starting stream" : "stopping stream");
+    was_streaming = streaming;
+   }
    try {
     std::string previous_error = idle_error;
     if (!p_monitors[0] && !idle_display) idle_display.reset(new idle_output());
@@ -787,7 +1059,12 @@ int main (int argc, char *argv[]){
     display_failed = true;
     break;
    }
-   mg_mgr_poll(&mgr, 10);
+   mg_mgr_poll(&mgr, p_monitors[0] ? 0 : 10);
+   if (std::chrono::steady_clock::now() >= next_status) {
+    sample_cpu_usage();
+    broadcast_status();
+    next_status = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+   }
    if (restore_pending && std::chrono::steady_clock::now() >= next_restore) {
     restore_saved_source();
     next_restore = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -799,17 +1076,37 @@ int main (int argc, char *argv[]){
       if (client->label[0] == 'W') report_error(client, "NDI monitor failed; see service logs");
      delete p_monitors[i];
      p_monitors[i] = nullptr;
+     // Start over with a fresh display and receiver in case either caused the failure.
+     display_output.reset();
+     release_receiver();
      ndi_running_name[i].clear();
+     ndi_running_url[i].clear();
      if (restore_on_failure && !app_settings.saved_source.empty())
        restore_pending = true;
     }
    }
   }
+  if (restart_requested) {
+    // Let the "restarting" notice reach browsers before the sockets close.
+    const auto flush_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (std::chrono::steady_clock::now() < flush_until) mg_mgr_poll(&mgr, 20);
+  }
   for (auto* instance : p_monitors) delete instance;
+  release_receiver();
   idle_display.reset();
+  display_output.reset();
+  display_wakeup = nullptr;
   mg_mgr_free(&mgr);
   NDIlib_find_destroy(pNDI_find);
   NDIlib_destroy();
+  if (restart_requested && !stopping) {
+    fflush(stdout);
+    fflush(stderr);
+    execv("/proc/self/exe", argv);
+    execvp(argv[0], argv);
+    fprintf(stderr, "Cannot restart NDI Monitor: %s\n", strerror(errno));
+    return EXIT_FAILURE;
+  }
   return listening && !display_failed ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 

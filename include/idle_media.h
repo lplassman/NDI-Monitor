@@ -31,6 +31,9 @@ enum class idle_yuv_colorspace { bt601, bt709, full_range };
 
 struct idle_frame {
   std::vector<uint8_t> pixels;
+  std::shared_ptr<AVFrame> decoded;
+  const uint8_t* planes[3] = {};
+  int strides[3] = {};
   int width = 0;
   int height = 0;
   int stride = 0;
@@ -153,6 +156,7 @@ class idle_decoder {
 
  private:
   void convert(idle_frame& result) {
+    result = idle_frame{};
     const int width = frame_->width, height = frame_->height;
     if (width <= 0 || height <= 0 || width > 7680 || height > 4320 ||
         uint64_t(width) * height > uint64_t(7680) * 4320)
@@ -165,28 +169,23 @@ class idle_decoder {
     const bool bt601 = frame_->colorspace == AVCOL_SPC_UNSPECIFIED ||
                        frame_->colorspace == AVCOL_SPC_BT470BG ||
                        frame_->colorspace == AVCOL_SPC_SMPTE170M;
+    const int chroma_width = (width + 1) / 2;
     if (prefer_yuv_ && (format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) &&
-        (bt601 || bt709) && !(full_range && bt709)) {
+        (bt601 || bt709) && !(full_range && bt709) &&
+        frame_->data[0] && frame_->data[1] && frame_->data[2] &&
+        frame_->linesize[0] >= width && frame_->linesize[1] >= chroma_width &&
+        frame_->linesize[2] >= chroma_width) {
       result.format = idle_pixel_format::yuv420p;
       result.colorspace = full_range ? idle_yuv_colorspace::full_range :
                           bt709 ? idle_yuv_colorspace::bt709 : idle_yuv_colorspace::bt601;
-      result.stride = width;
-      const int chroma_width = (width + 1) / 2;
-      const int chroma_height = (height + 1) / 2;
-      const size_t y_size = size_t(width) * height;
-      const size_t chroma_size = size_t(chroma_width) * chroma_height;
-      result.pixels.resize(y_size + 2 * chroma_size);
-      uint8_t* planes[] = {result.pixels.data(), result.pixels.data() + y_size,
-                           result.pixels.data() + y_size + chroma_size};
-      const int widths[] = {width, chroma_width, chroma_width};
-      const int heights[] = {height, chroma_height, chroma_height};
+      AVFrame* retained = av_frame_clone(frame_);
+      if (!retained) throw std::runtime_error("Cannot retain idle video frame");
+      result.decoded = std::shared_ptr<AVFrame>(retained, [](AVFrame* frame) { av_frame_free(&frame); });
       for (int plane = 0; plane < 3; ++plane) {
-        if (!frame_->data[plane] || std::abs(int64_t(frame_->linesize[plane])) < widths[plane])
-          throw std::runtime_error("Invalid idle video frame planes");
-        for (int y = 0; y < heights[plane]; ++y)
-          std::memcpy(planes[plane] + size_t(y) * widths[plane],
-                      frame_->data[plane] + ptrdiff_t(y) * frame_->linesize[plane], widths[plane]);
+        result.planes[plane] = retained->data[plane];
+        result.strides[plane] = retained->linesize[plane];
       }
+      result.stride = result.strides[0];
     } else {
       result.format = idle_pixel_format::bgra;
       if (prefer_yuv_ && !reported_conversion_) {
@@ -240,8 +239,9 @@ class idle_decoder {
 
 class idle_media_player {
  public:
-  idle_media_player(const std::string& path, const std::string& mode, bool prefer_yuv = false)
-      : decoder_(new idle_decoder(path, mode, prefer_yuv)) {
+  idle_media_player(const std::string& path, const std::string& mode, bool prefer_yuv = false,
+                    void (*notify)(void*) = nullptr, void* notify_data = nullptr)
+      : decoder_(new idle_decoder(path, mode, prefer_yuv)), notify_(notify), notify_data_(notify_data) {
     if (!decoder_->next(pending_)) throw std::runtime_error("Idle media contains no decodable frame");
     if (mode == "video") {
       decoder_->rewind();
@@ -258,7 +258,7 @@ class idle_media_player {
   }
   bool take_frame(idle_frame& frame) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (pending_.pixels.empty()) return false;
+    if (pending_.pixels.empty() && !pending_.decoded) return false;
     frame = std::move(pending_);
     pending_ = idle_frame{};
     return true;
@@ -303,14 +303,20 @@ class idle_media_player {
             std::chrono::duration<double>(position));
         std::unique_lock<std::mutex> lock(mutex_);
         if (wake_.wait_until(lock, due, [this] { return stopping_; })) return;
+        const bool notify = pending_.pixels.empty() && !pending_.decoded;
         pending_ = std::move(frame);
+        lock.unlock();
+        if (notify && notify_) notify_(notify_data_);
       }
     } catch (const std::exception& error) {
       std::lock_guard<std::mutex> lock(mutex_);
       error_ = error.what();
+      if (notify_) notify_(notify_data_);
     }
   }
   std::unique_ptr<idle_decoder> decoder_;
+  void (*notify_)(void*) = nullptr;
+  void* notify_data_ = nullptr;
   std::mutex mutex_;
   std::condition_variable wake_;
   bool stopping_ = false;
