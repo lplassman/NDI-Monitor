@@ -1,3 +1,28 @@
+#include <cassert>
+#include <cstdint>
+#include <vector>
+#include <SDL.h>
+
+// Exercise monitor scheduling without a KMS/DRM display.
+#define NDI_MONITOR_GPU_OUTPUT_H
+static int gpu_creates = 0, gpu_clears = 0, gpu_destroys = 0;
+static std::vector<uint8_t> gpu_pixels;
+static Uint32 gpu_format;
+static int gpu_stride;
+class gpu_output {
+ public:
+  gpu_output() { ++gpu_creates; }
+  ~gpu_output() { ++gpu_destroys; }
+  void render(const uint8_t* pixels, int width, int height, int stride,
+              Uint32 format, double aspect) {
+    assert(width == 2 && height == 2 && aspect == 1);
+    gpu_format = format;
+    gpu_stride = stride;
+    gpu_pixels.assign(pixels, pixels + stride * height);
+  }
+  void clear() { ++gpu_clears; }
+};
+
 #define main ndi_monitor_main
 #include "../ndi_monitor.cpp"
 #undef main
@@ -10,13 +35,15 @@ static uint8_t video_pixels[] = {
   0, 0, 255, 0, 0, 255, 0, 0,
   255, 0, 0, 0, 255, 255, 255, 0
 };
+static uint8_t uyvy_pixels[] = {128, 16, 128, 32, 99, 99, 128, 48, 128, 64, 99, 99};
+static uint8_t uyvy_packed[] = {128, 16, 128, 32, 128, 48, 128, 64};
 static int receiver_token;
 static int finder_token;
 static int creates = 0, destroys = 0, opens = 0, closes = 0, unmaps = 0;
 static bool create_fails = false, query_fails = false, map_fails = false;
 static std::atomic<int> frames_freed{0};
 static std::atomic<int> captures{0};
-enum class capture_mode { video, bad_format, bad_stride, error };
+enum class capture_mode { video, alpha, bad_format, bad_stride, odd_width, error };
 static capture_mode mode = capture_mode::video;
 static NDIlib_source_t sources[] = {
   {"Test source", "127.0.0.1:5960"},
@@ -108,7 +135,8 @@ extern "C" const NDIlib_source_t* NDIlib_find_get_current_sources(
 
 extern "C" NDIlib_recv_instance_t NDIlib_recv_create_v3(
     const NDIlib_recv_create_v3_t* settings) {
-  assert(settings->color_format == NDIlib_recv_color_format_BGRX_BGRA);
+  assert(settings->color_format == (framebuffer_selected
+      ? NDIlib_recv_color_format_BGRX_BGRA : NDIlib_recv_color_format_UYVY_BGRA));
   assert(settings->bandwidth == NDIlib_recv_bandwidth_highest);
   assert(!settings->allow_video_fields);
   assert(std::strcmp(settings->source_to_connect_to.p_ndi_name, "Test source") == 0);
@@ -128,12 +156,17 @@ extern "C" NDIlib_frame_type_e NDIlib_recv_capture_v3(
   assert(!audio && !metadata && timeout <= 100);
   if (captures++ == 0) {
     if (mode == capture_mode::error) return NDIlib_frame_type_error;
-    video->xres = video->yres = 2;
-    video->line_stride_in_bytes = mode == capture_mode::bad_stride ? 1 : 8;
+    video->xres = mode == capture_mode::odd_width ? 1 : 2;
+    video->yres = 2;
+    const bool uyvy = !framebuffer_selected && mode != capture_mode::alpha;
+    video->line_stride_in_bytes = mode == capture_mode::bad_stride ? 1 : (uyvy ? 6 : 8);
     video->picture_aspect_ratio = 1;
-    video->p_data = video_pixels;
+    video->p_data = uyvy ? uyvy_pixels : video_pixels;
     video->FourCC = mode == capture_mode::bad_format
-        ? NDIlib_FourCC_video_type_UYVY : NDIlib_FourCC_video_type_BGRX;
+        ? NDIlib_FourCC_video_type_UYVA
+        : (uyvy ? NDIlib_FourCC_video_type_UYVY
+                : mode == capture_mode::alpha ? NDIlib_FourCC_video_type_BGRA
+                                              : NDIlib_FourCC_video_type_BGRX);
     return NDIlib_frame_type_video;
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -142,7 +175,7 @@ extern "C" NDIlib_frame_type_e NDIlib_recv_capture_v3(
 
 extern "C" void NDIlib_recv_free_video_v2(
     NDIlib_recv_instance_t, const NDIlib_video_frame_v2_t* frame) {
-  assert(frame->p_data == video_pixels);
+  assert(frame->p_data == video_pixels || frame->p_data == uyvy_pixels);
   ++frames_freed;
 }
 
@@ -162,7 +195,41 @@ static void command(mg_connection& client, const char* json) {
 }
 
 int main() {
+  {
+    monitor receiver("Test source");
+    wait_for([] { return frames_freed == 1; });
+    receiver.present_pending();
+    assert(!receiver.failed());
+    assert(gpu_creates == 1 && opens == 0);
+    assert(gpu_format == SDL_PIXELFORMAT_UYVY && gpu_stride == 4);
+    assert(gpu_pixels == std::vector<uint8_t>(uyvy_packed, uyvy_packed + sizeof(uyvy_packed)));
+  }
+  assert(gpu_clears == 1 && gpu_destroys == 1);
+  mode = capture_mode::alpha;
+  {
+    monitor receiver("Test source");
+    wait_for([] { return frames_freed == 2; });
+    receiver.present_pending();
+    assert(!receiver.failed());
+    assert(gpu_format == SDL_PIXELFORMAT_BGRA32 && gpu_stride == 8);
+    assert(gpu_pixels == std::vector<uint8_t>(video_pixels, video_pixels + sizeof(video_pixels)));
+  }
+  for (auto failure : {capture_mode::bad_stride, capture_mode::odd_width, capture_mode::bad_format}) {
+    mode = failure;
+    const int previous_frees = frames_freed;
+    {
+      monitor receiver("Test source");
+      wait_for([&] { return receiver.failed(); });
+    }
+    assert(frames_freed == previous_frees + 1);
+  }
+  assert(gpu_clears == 5 && gpu_destroys == 5);
+  mode = capture_mode::video;
+  frames_freed = 0;
+  destroys = 0;
+
   framebuffer_path = "/test-fb";
+  framebuffer_selected = true;
   {
     monitor receiver("Test source");
     wait_for([] { return frames_freed == 1; });

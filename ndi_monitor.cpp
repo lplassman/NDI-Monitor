@@ -24,9 +24,7 @@
 #include <mutex>
 #include <climits>
 #include "framebuffer.h"
-#ifdef NDI_MONITOR_GPU_OUTPUT
 #include "gpu_output.h"
-#endif
 
 #include <getopt.h> 
 #include <condition_variable>
@@ -59,14 +57,14 @@ struct monitor {
  private:	
  void receive();
  std::unique_ptr<framebuffer> m_framebuffer;
-#ifdef NDI_MONITOR_GPU_OUTPUT
  std::unique_ptr<gpu_output> m_gpu_output;
  std::mutex m_frame_mutex;
  std::vector<uint8_t> m_pending_pixels;
  int m_pending_width = 0;
  int m_pending_height = 0;
+ int m_pending_stride = 0;
+ Uint32 m_pending_format = SDL_PIXELFORMAT_UNKNOWN;
  double m_pending_aspect = 0;
-#endif
 	NDIlib_recv_instance_t m_pNDI_recv; // Create the receiver
 	std::atomic<bool> m_exit;	// Are we ready to exit
   std::atomic<bool> m_failed{false};
@@ -79,19 +77,16 @@ struct monitor {
 //Constructor
 monitor::monitor(const char* source, const char* url)
     : m_pNDI_recv(NULL), m_exit(false) {
-#ifdef NDI_MONITOR_GPU_OUTPUT
   if (framebuffer_selected)
     m_framebuffer.reset(new framebuffer(framebuffer_path.c_str()));
   else
     m_gpu_output.reset(new gpu_output());
-#else
-  m_framebuffer.reset(new framebuffer(framebuffer_path.c_str()));
-#endif
   printf("Starting Monitor for %s\n", source);
   NDIlib_recv_create_v3_t settings = {};
   settings.source_to_connect_to.p_ndi_name = source;
   settings.source_to_connect_to.p_url_address = url;
-  settings.color_format = NDIlib_recv_color_format_BGRX_BGRA;
+  settings.color_format = m_gpu_output ? NDIlib_recv_color_format_UYVY_BGRA
+                                       : NDIlib_recv_color_format_BGRX_BGRA;
   settings.bandwidth = NDIlib_recv_bandwidth_highest;
   settings.allow_video_fields = false;
   m_pNDI_recv = NDIlib_recv_create_v3(&settings);
@@ -110,18 +105,22 @@ void monitor::receive() {
     const auto type = NDIlib_recv_capture_v3(m_pNDI_recv, &video, nullptr, nullptr, 100);
     if (type == NDIlib_frame_type_video) {
       try {
-        if (video.FourCC != NDIlib_FourCC_video_type_BGRX &&
-            video.FourCC != NDIlib_FourCC_video_type_BGRA)
-          throw std::runtime_error("NDI receiver returned an unsupported pixel format");
-#ifdef NDI_MONITOR_GPU_OUTPUT
         if (m_gpu_output) {
+          const bool uyvy = video.FourCC == NDIlib_FourCC_video_type_UYVY;
+          if (!uyvy && video.FourCC != NDIlib_FourCC_video_type_BGRA &&
+              video.FourCC != NDIlib_FourCC_video_type_BGRX)
+            throw std::runtime_error("NDI receiver returned an unsupported pixel format");
+          const int bytes_per_pixel = uyvy ? 2 : 4;
           if (!video.p_data || video.xres <= 0 || video.yres <= 0 ||
-              video.xres > INT_MAX / 4 ||
-              int64_t(video.line_stride_in_bytes) < int64_t(video.xres) * 4) {
+              (uyvy && video.xres % 2 != 0) ||
+              video.xres > INT_MAX / bytes_per_pixel ||
+              int64_t(video.line_stride_in_bytes) < int64_t(video.xres) * bytes_per_pixel) {
             throw std::runtime_error("Invalid NDI video frame");
           }
-          const size_t row_bytes = size_t(video.xres) * 4;
-          if (size_t(video.yres) > SIZE_MAX / row_bytes)
+          const size_t row_bytes = size_t(video.xres) * bytes_per_pixel;
+          if (size_t(video.yres) > SIZE_MAX / row_bytes ||
+              uint64_t(video.yres - 1) * uint64_t(video.line_stride_in_bytes) +
+                  row_bytes > SIZE_MAX)
             throw std::runtime_error("NDI video frame is too large");
           std::vector<uint8_t> frame(row_bytes * size_t(video.yres));
           for (int y = 0; y < video.yres; ++y) {
@@ -133,10 +132,14 @@ void monitor::receive() {
           m_pending_pixels.swap(frame);
           m_pending_width = video.xres;
           m_pending_height = video.yres;
+          m_pending_stride = static_cast<int>(row_bytes);
+          m_pending_format = uyvy ? SDL_PIXELFORMAT_UYVY : SDL_PIXELFORMAT_BGRA32;
           m_pending_aspect = video.picture_aspect_ratio;
         } else
-#endif
         {
+          if (video.FourCC != NDIlib_FourCC_video_type_BGRX &&
+              video.FourCC != NDIlib_FourCC_video_type_BGRA)
+            throw std::runtime_error("NDI receiver returned an unsupported pixel format");
           m_framebuffer->render(video.p_data, video.xres, video.yres,
                                 video.line_stride_in_bytes, video.picture_aspect_ratio);
         }
@@ -155,11 +158,12 @@ void monitor::receive() {
 }
 
 void monitor::present_pending() {
-#ifdef NDI_MONITOR_GPU_OUTPUT
   if (!m_gpu_output) return;
   std::vector<uint8_t> pixels;
   int width;
   int height;
+  int stride;
+  Uint32 format;
   double aspect;
   {
     std::lock_guard<std::mutex> lock(m_frame_mutex);
@@ -167,15 +171,16 @@ void monitor::present_pending() {
     pixels.swap(m_pending_pixels);
     width = m_pending_width;
     height = m_pending_height;
+    stride = m_pending_stride;
+    format = m_pending_format;
     aspect = m_pending_aspect;
   }
   try {
-    m_gpu_output->render(pixels.data(), width, height, width * 4, aspect);
+    m_gpu_output->render(pixels.data(), width, height, stride, format, aspect);
   } catch (const std::exception& error) {
     fprintf(stderr, "Monitor: %s\n", error.what());
     m_failed = true;
   }
-#endif
 }
 
 // Destructor
@@ -184,9 +189,7 @@ monitor::~monitor(void){	// Wait for the thread to exit
   if (m_thread.joinable()) m_thread.join();
   NDIlib_recv_destroy(m_pNDI_recv);
   if (m_framebuffer) m_framebuffer->clear();
-#ifdef NDI_MONITOR_GPU_OUTPUT
   if (m_gpu_output) m_gpu_output->clear();
-#endif
 }
 
 
@@ -452,7 +455,7 @@ int main (int argc, char *argv[]){
     }
    }
    if (!stored) {
-    fprintf(stderr, "Only one framebuffer monitor is supported; ignoring extra presets\n");
+    fprintf(stderr, "Only one monitor is supported; ignoring extra presets\n");
     break;
    }
    try {

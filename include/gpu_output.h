@@ -50,20 +50,26 @@ class gpu_output {
   gpu_output& operator=(const gpu_output&) = delete;
 
   void render(const uint8_t* pixels, int width, int height, int stride,
-              double aspect_ratio) {
+              Uint32 format, double aspect_ratio) {
+    const bool uyvy = format == SDL_PIXELFORMAT_UYVY;
+    if (!uyvy && format != SDL_PIXELFORMAT_BGRA32)
+      throw std::runtime_error("Unsupported GPU video format");
     if (!pixels || width <= 0 || height <= 0 ||
-        int64_t(stride) < int64_t(width) * 4) {
+        (uyvy && width % 2 != 0) ||
+        int64_t(stride) < int64_t(width) * (uyvy ? 2 : 4)) {
       throw std::runtime_error("Invalid NDI video frame");
     }
     if (!std::isfinite(aspect_ratio) || aspect_ratio <= 0)
       aspect_ratio = double(width) / height;
-    if (!texture_ || texture_width_ != width || texture_height_ != height) {
+    if (!texture_ || texture_width_ != width || texture_height_ != height ||
+        texture_format_ != format) {
       if (texture_) SDL_DestroyTexture(texture_);
-      texture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_BGRA32,
+      texture_ = SDL_CreateTexture(renderer_, format,
                                    SDL_TEXTUREACCESS_STREAMING, width, height);
       if (!texture_) fail("Cannot create GPU video texture");
       texture_width_ = width;
       texture_height_ = height;
+      texture_format_ = format;
       if (SDL_SetTextureBlendMode(texture_, SDL_BLENDMODE_NONE) != 0)
         fail("Cannot configure GPU video texture");
     }
@@ -121,6 +127,7 @@ class gpu_output {
   int height_ = 0;
   int texture_width_ = 0;
   int texture_height_ = 0;
+  Uint32 texture_format_ = SDL_PIXELFORMAT_UNKNOWN;
 };
 
 #endif
