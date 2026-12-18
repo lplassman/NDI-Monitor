@@ -1,15 +1,22 @@
 # NDI Monitor
 
-NDI Monitor is an application that connects to any Full NDI stream and displays the output on a connected display
+NDI Monitor connects to a Full NDI stream using the native NDI SDK. All builds present video through an accelerated SDL2 KMS/DRM renderer by default.
 
 ## Features
 - Manage NDI sources using the integrated web server
-- Nearly zero latency
+- Direct SDK capture with GPU-scaled KMS/DRM output
 - Uses the latest version of NDI - NDI 5
 
 
-### Ensure a version of FFMPEG with NDI support is installed on the system
-- If FFMPEG not installed, follow instructions here to do so: [Install FFMPEG-NDI](https://github.com/lplassman/FFMPEG-NDI)
+### Display requirements
+
+No external player, X11, or Wayland dependency is required. The NDI SDK provides video decoding. Audio playback is not supported.
+
+All builds use SDL2's KMS/DRM video driver and an accelerated, vertical-sync renderer. They require an SDL2 package built with KMS/DRM support, a compatible Linux graphics driver with KMS enabled, access to the primary DRM device (normally through the `video` group), and exclusive use of the display. On Raspberry Pi, enable the KMS graphics driver; legacy framebuffer-only configurations cannot use this renderer. The installer includes `libsdl2-2.0-0`, `libgl1-mesa-dri`, and `libgbm1`.
+
+The receiver requests UYVY for video without alpha and uploads it to a streaming SDL UYVY texture. NDI delivers sources with alpha as BGRA, which uses a BGRA texture with blending disabled, as before. Frames are copied to the display thread before upload, and SDL or the graphics driver may perform format conversion if UYVY textures are not natively supported. NDI decoding and frame transfers still use CPU/memory bandwidth.
+
+Run on a dedicated console without a desktop: KMS/DRM takes control of the display and cannot share it with a desktop compositor. Video is scaled with nearest-neighbor sampling to fit the active mode, preserving the NDI picture aspect ratio with black bars where necessary. The renderer requests vertical synchronization; actual latency still depends on the sender, network, SDK, and display. The optional fbdev output requires a writable framebuffer with packed true-color 16-, 24-, or 32-bit pixels; configure its display resolution before starting. Its writes are not synchronized to vertical blank.
 
 ### Download required installation files
 
@@ -85,15 +92,17 @@ Once the installation process is complete, it will create an executable file loc
 
 The installer also creates a symlink to /usr/bin so that it can be run from a normal terminal.
 
-To run and start the web server while specifying a path to where the recordings should be stored:
+Run the monitor and its web server, then open the device's IP address in a browser to select a source:
 
 ```
 ndi_monitor
 ```
 
+On all architectures, run from a dedicated console; the service sets `SDL_VIDEODRIVER=KMSDRM`. To run it manually, use `SDL_VIDEODRIVER=KMSDRM ndi_monitor`. The renderer requires an accelerated SDL2 KMS/DRM backend and fails rather than silently switching to CPU rendering. Use `ndi_monitor --framebuffer /dev/fb0` to explicitly select the legacy fbdev output. Only one source can be displayed at a time; stop it before selecting another. Stopping a source or shutting down clears the display.
+
 ## Install service file for starting ndi_monitor on boot
 
-By default this service file runs ndi_monitor as the "ndi" user. Customize the default user before installing:
+By default this service runs as the `ndi` user with supplementary `video` group access to DRM or framebuffer devices. Create that user or customize it before installing. The service selects SDL's KMSDRM driver; depending on the system, it may also need access to an available dedicated TTY. Use `--framebuffer /dev/fb1` in `ExecStart` to use fbdev instead:
 
 ```
 sudo nano ./ndi_monitor.service
@@ -105,3 +114,30 @@ sudo cp ./ndi_monitor.service /etc/systemd/system/
 sudo systemctl enable ndi_monitor.service
 sudo systemctl start ndi_monitor.service
 ```
+
+## Development checks
+
+The fbdev tests need only the system compiler and Linux headers:
+
+```
+g++ -std=c++14 -Wall -Wextra -Werror -Iinclude tests/framebuffer_test.cpp -o /tmp/ndi-framebuffer-test
+/tmp/ndi-framebuffer-test
+```
+
+With the downloaded NDI SDK headers in `include/`, receiver and source-control tests use SDK, SDL output, and framebuffer fixtures (no NDI runtime or display hardware required):
+
+```
+g++ -std=c++14 -pthread -Iinclude $(pkg-config --cflags sdl2) tests/monitor_test.cpp mongoose.c mjson.c \
+  -Wl,--wrap=open,--wrap=close,--wrap=ioctl,--wrap=mmap,--wrap=munmap -o /tmp/ndi-monitor-test
+/tmp/ndi-monitor-test
+```
+
+The SDL texture and format-switching tests use SDL headers and a renderer fixture:
+
+```
+g++ -std=c++14 -Wall -Wextra -Werror -Iinclude $(pkg-config --cflags sdl2) \
+  tests/gpu_output_test.cpp -o /tmp/ndi-gpu-output-test
+/tmp/ndi-gpu-output-test
+```
+
+All builds require SDL2 development files and `pkg-config`; the installer installs `libsdl2-dev` and `pkg-config`. Live KMS/DRM rendering can only be verified on a machine with a supported graphics driver and an available console display.

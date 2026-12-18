@@ -1,5 +1,10 @@
 #!/usr/bin/env sh
 
+set -eu
+
+SDL_CFLAGS=$(pkg-config --cflags sdl2)
+SDL_LIBS=$(pkg-config --libs sdl2)
+
 if [ ! -d "build" ]; then
   mkdir build
 fi
@@ -15,4 +20,6 @@ fi
 cp "NDI SDK for Linux"/include/* include/
 cp "NDI SDK for Linux"/lib/arm-rpi4-linux-gnueabihf/* lib/
 
-g++ -std=c++14 -pthread  -Wl,--allow-shlib-undefined -Wl,--as-needed -Iinclude/ -L lib -o build/ndi_monitor ndi_monitor.cpp mongoose.c mjson.c -lndi -ldl
+g++ -std=c++14 -O2 -pthread $SDL_CFLAGS \
+  -Wl,--allow-shlib-undefined -Wl,--as-needed -Iinclude/ -L lib \
+  -o build/ndi_monitor ndi_monitor.cpp mongoose.c mjson.c -lndi -ldl $SDL_LIBS
