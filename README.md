@@ -5,7 +5,7 @@ NDI Monitor connects to a Full NDI stream using the native NDI SDK. All builds p
 ## Features
 - Manage NDI sources using the integrated web server
 - Direct SDK capture with GPU-scaled KMS/DRM output
-- Uses the latest version of NDI - NDI 5
+- Uses the latest version of NDI - NDI 6
 
 
 ### Display requirements
