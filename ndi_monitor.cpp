@@ -29,7 +29,9 @@
 #include <getopt.h> 
 #include <condition_variable>
 #include <chrono>
+#include <map>
 #include "settings.h"
+#include "idle_media.h"
 
 #include <Processing.NDI.Lib.h>
 
@@ -204,6 +206,72 @@ static const int no_monitors = 1; //max number of monitor instances
 monitor* p_monitors[no_monitors] = { 0 };
 std::string ndi_running_name[no_monitors] = { "" };
 
+static std::string idle_error;
+
+static std::string installation_path(const std::string& filename) {
+  const size_t slash = settings_path.find_last_of('/');
+  return (slash == std::string::npos ? std::string(".") : settings_path.substr(0, slash)) + "/" + filename;
+}
+
+class idle_output {
+ public:
+  idle_output() {
+    if (framebuffer_selected) framebuffer_.reset(new framebuffer(framebuffer_path.c_str()));
+    else gpu_.reset(new gpu_output());
+    black();
+    idle_error.clear();
+    if (app_settings.idle_mode != "black") {
+      try {
+        const bool planar = gpu_ && gpu_->supports_yuv420();
+        if (app_settings.idle_mode == "video" && gpu_ && !planar)
+          fprintf(stderr, "GPU renderer does not advertise planar YUV; idle video uses CPU color conversion\n");
+        media_.reset(new idle_media_player(installation_path(app_settings.idle_file), app_settings.idle_mode, planar));
+        present();
+      } catch (const std::exception& error) {
+        idle_error = error.what();
+        fprintf(stderr, "Idle output: %s\n", idle_error.c_str());
+      }
+    }
+  }
+  void present() {
+    if (!media_) return;
+    const std::string error = media_->take_error();
+    if (!error.empty()) {
+      idle_error = error;
+      fprintf(stderr, "Idle output: %s\n", error.c_str());
+      media_.reset();
+      black();
+      return;
+    }
+    idle_frame frame;
+    if (media_->take_frame(frame)) {
+      if (frame.format == idle_pixel_format::yuv420p) {
+        SDL_YUV_CONVERSION_MODE mode = SDL_YUV_CONVERSION_BT601;
+        if (frame.colorspace == idle_yuv_colorspace::bt709) mode = SDL_YUV_CONVERSION_BT709;
+        else if (frame.colorspace == idle_yuv_colorspace::full_range) mode = SDL_YUV_CONVERSION_JPEG;
+        gpu_->render(frame.pixels.data(), frame.width, frame.height, frame.stride,
+                     SDL_PIXELFORMAT_IYUV, frame.aspect, mode);
+      } else {
+        render(frame.pixels.data(), frame.width, frame.height, frame.stride, frame.aspect);
+      }
+    }
+  }
+ private:
+  void black() {
+    const uint8_t pixel[] = {0, 0, 0, 255};
+    render(pixel, 1, 1, 4, 1);
+  }
+  void render(const uint8_t* pixels, int width, int height, int stride, double aspect) {
+    if (gpu_) gpu_->render(pixels, width, height, stride, SDL_PIXELFORMAT_BGRA32, aspect);
+    else framebuffer_->render(pixels, width, height, stride, aspect);
+  }
+  std::unique_ptr<framebuffer> framebuffer_;
+  std::unique_ptr<gpu_output> gpu_;
+  std::unique_ptr<idle_media_player> media_;
+};
+
+static std::unique_ptr<idle_output> idle_display;
+
 static void report_error(struct mg_connection* c, const char* message) {
   fprintf(stderr, "%s\n", message);
   char* json = mjson_aprintf("{\"prefix\":\"error\",\"message\":%Q}", message);
@@ -215,8 +283,9 @@ static void report_error(struct mg_connection* c, const char* message) {
 
 static void send_settings(struct mg_connection* c) {
   char* json = mjson_aprintf(
-      "{\"prefix\":\"settings\",\"action\":\"display\",\"receiver_id\":%Q,\"saved_source\":%Q}",
-      app_settings.receiver_id.c_str(), app_settings.saved_source.c_str());
+      "{\"prefix\":\"settings\",\"action\":\"display\",\"receiver_id\":%Q,\"saved_source\":%Q,\"idle_mode\":%Q,\"idle_error\":%Q}",
+      app_settings.receiver_id.c_str(), app_settings.saved_source.c_str(),
+      app_settings.idle_mode.c_str(), idle_error.c_str());
   if (!json) {
     report_error(c, "Cannot encode settings");
     return;
@@ -245,6 +314,7 @@ static void restore_saved_source() {
   for (uint32_t i = 0; i < count; ++i) {
     if (sources[i].p_ndi_name && app_settings.saved_source == sources[i].p_ndi_name) {
       try {
+        idle_display.reset();
         std::unique_ptr<monitor> instance(new monitor(sources[i].p_ndi_name, sources[i].p_url_address));
         ndi_running_name[0] = app_settings.saved_source;
         p_monitors[0] = instance.release();
@@ -269,13 +339,124 @@ static bool parse_id(const std::string& text, size_t limit, size_t& id) {
   return true;
 }
 
+struct idle_upload {
+  FILE* file = nullptr;
+  std::string path;
+  std::string mode;
+  size_t expected = 0;
+  size_t received = 0;
+  ~idle_upload() {
+    if (file) fclose(file);
+    if (!path.empty()) unlink(path.c_str());
+  }
+};
+
+static std::map<mg_connection*, std::unique_ptr<idle_upload>> idle_uploads;
+static const size_t max_idle_upload = 256 * 1024 * 1024;
+
+static void upload_reply(mg_connection* c, int status, const std::string& message) {
+  mg_http_reply(c, status, "Content-Type: text/plain; charset=utf-8\r\n", "%s", message.c_str());
+  c->is_draining = 1;
+}
+
+static void process_idle_upload(mg_connection* c, mg_http_message* hm, bool partial) {
+  if (c->is_draining) return;
+  try {
+    auto& upload = idle_uploads[c];
+    if (!upload) {
+      if (idle_uploads.size() > 2) throw std::runtime_error("Too many uploads in progress");
+      if (std::string(hm->method.ptr, hm->method.len) != "POST" ||
+          mg_http_get_header(hm, "Transfer-Encoding"))
+        throw std::runtime_error("Upload requires a POST with a content length");
+      mg_str* length = mg_http_get_header(hm, "Content-Length");
+      if (!length) throw std::runtime_error("Upload requires a content length");
+      const std::string size_text(length->ptr, length->len);
+      if (size_text.empty() || size_text.find_first_not_of("0123456789") != std::string::npos)
+        throw std::runtime_error("Invalid upload size");
+      errno = 0;
+      unsigned long long size = strtoull(size_text.c_str(), nullptr, 10);
+      if (errno || size == 0 || size > max_idle_upload)
+        throw std::runtime_error("Upload must be between 1 byte and 256 MiB");
+      char mode[16] = {};
+      if (mg_http_get_var(&hm->query, "mode", mode, sizeof(mode)) <= 0 ||
+          (strcmp(mode, "image") != 0 && strcmp(mode, "video") != 0))
+        throw std::runtime_error("Choose image or video");
+      std::unique_ptr<idle_upload> created(new idle_upload());
+      created->expected = static_cast<size_t>(size);
+      created->mode = mode;
+      std::string pattern = installation_path("idle-media-XXXXXX");
+      std::vector<char> name(pattern.begin(), pattern.end());
+      name.push_back('\0');
+      int fd = mkstemp(name.data());
+      if (fd < 0) throw std::runtime_error(std::string("Cannot create upload: ") + strerror(errno));
+      created->path = name.data();
+      created->file = fdopen(fd, "wb");
+      if (!created->file) {
+        int error = errno;
+        close(fd);
+        throw std::runtime_error(std::string("Cannot open upload: ") + strerror(error));
+      }
+      upload = std::move(created);
+    }
+    const mg_str data = partial ? hm->chunk : hm->body;
+    if (data.len > upload->expected - upload->received)
+      throw std::runtime_error("Upload exceeds declared size");
+    if (data.len && fwrite(data.ptr, 1, data.len, upload->file) != data.len)
+      throw std::runtime_error("Cannot write uploaded media");
+    upload->received += data.len;
+    if (partial && data.len) mg_http_delete_chunk(c, hm);
+    if (upload->received != upload->expected) return;
+    if (fflush(upload->file) != 0 || fsync(fileno(upload->file)) != 0)
+      throw std::runtime_error("Cannot flush uploaded media");
+    int close_result = fclose(upload->file);
+    upload->file = nullptr;
+    if (close_result != 0) throw std::runtime_error("Cannot close uploaded media");
+    idle_decoder decoder(upload->path, upload->mode, !framebuffer_selected);
+    idle_frame frame;
+    if (!decoder.next(frame)) throw std::runtime_error("Uploaded media contains no decodable frame");
+    if (upload->mode == "video") decoder.rewind();
+    monitor_settings updated = app_settings;
+    updated.idle_mode = upload->mode;
+    updated.idle_file = upload->path.substr(upload->path.find_last_of('/') + 1);
+    write_settings(settings_path, updated);
+    std::string previous = app_settings.idle_file;
+    app_settings = updated;
+    upload->path.clear();
+    idle_uploads.erase(c);
+    idle_error.clear();
+    idle_display.reset();
+    if (!previous.empty() && unlink(installation_path(previous).c_str()) != 0 && errno != ENOENT)
+      fprintf(stderr, "Cannot remove old idle media: %s\n", strerror(errno));
+    broadcast_settings();
+    upload_reply(c, 200, "Idle media saved");
+  } catch (const std::exception& error) {
+    fprintf(stderr, "Idle upload: %s\n", error.what());
+    idle_uploads.erase(c);
+    upload_reply(c, 400, error.what());
+  }
+}
+
 static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data){
+  if (ev == MG_EV_CLOSE) {
+    idle_uploads.erase(c);
+    mg_http_message pending = {};
+    if (!c->is_websocket && c->recv.len &&
+        mg_http_parse(reinterpret_cast<const char*>(c->recv.buf), c->recv.len, &pending) > 0 &&
+        mg_http_match_uri(&pending, "/idle-upload"))
+      mg_iobuf_del(&c->recv, 0, c->recv.len);
+  }
+  if (ev == MG_EV_HTTP_CHUNK) {
+    auto* hm = static_cast<mg_http_message*>(ev_data);
+    if (mg_http_match_uri(hm, "/idle-upload")) process_idle_upload(c, hm, true);
+  }
   if(ev == MG_EV_WS_OPEN){
     c->label[0] = 'W';  // Mark this connection as an established WS client
   }
   if (ev == MG_EV_HTTP_MSG){
   struct mg_http_message *hm = (struct mg_http_message *) ev_data;
-   if(mg_http_match_uri(hm, "/ws")){ //upgrade to WebSocket
+   if(mg_http_match_uri(hm, "/idle-upload")){
+      process_idle_upload(c, hm, false);
+   }else if(mg_http_match_uri(hm, "/ws")){ //upgrade to WebSocket
       mg_ws_upgrade(c, hm, NULL);
    }else if(mg_http_match_uri(hm, "/rest")) { //handle REST events
       mg_http_reply(c, 200, "", "{\"result\": %d}\n", 123);
@@ -320,6 +501,24 @@ static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data){
         app_settings = updated;
         restore_pending = false;
         restore_on_failure = false;
+        send_settings(c);
+        broadcast_settings();
+      } catch (const std::exception& error) {
+        report_error(c, error.what());
+      }
+    }
+    if (prefix_string == "set_idle_black" && action_string == "save") {
+      try {
+        monitor_settings updated = app_settings;
+        updated.idle_mode = "black";
+        updated.idle_file.clear();
+        write_settings(settings_path, updated);
+        std::string previous = app_settings.idle_file;
+        app_settings = updated;
+        idle_error.clear();
+        idle_display.reset();
+        if (!previous.empty() && unlink(installation_path(previous).c_str()) != 0 && errno != ENOENT)
+          fprintf(stderr, "Cannot remove old idle media: %s\n", strerror(errno));
         send_settings(c);
         broadcast_settings();
       } catch (const std::exception& error) {
@@ -437,6 +636,7 @@ static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data){
       }
       try {
         const auto& source = discovered_sources[source_id];
+        idle_display.reset();
         std::unique_ptr<monitor> instance(new monitor(
             source.name.c_str(), source.url.empty() ? nullptr : source.url.c_str()));
         ndi_running_name[monitor_id] = ndi_string;
@@ -502,6 +702,29 @@ long_options[] = {
         { 0, 0, 0, 0 }
 };
 
+static void initialize_settings() {
+  std::ifstream previous_settings(settings_path, std::ios::binary);
+  const bool new_settings = !previous_settings || previous_settings.peek() == std::ifstream::traits_type::eof();
+  std::string initial_source;
+  if (new_settings) {
+    errno = 0;
+    std::ifstream legacy("/opt/ndi_monitor/assets/presets.txt");
+    if (!legacy && errno != ENOENT)
+      throw std::runtime_error(std::string("Cannot open legacy presets: ") + std::strerror(errno));
+    std::string source;
+    while (std::getline(legacy, source)) {
+      if (source.empty()) continue;
+      if (!valid_setting_string(source, 1024, false))
+        throw std::runtime_error("Invalid legacy saved source");
+      initial_source = source;
+      break;
+    }
+    if (legacy.bad()) throw std::runtime_error("Cannot read legacy presets");
+  }
+  app_settings = load_settings(settings_path, initial_source);
+  restore_pending = !app_settings.saved_source.empty();
+}
+
 int main (int argc, char *argv[]){
   for (;;) {
    int idx;
@@ -525,26 +748,7 @@ int main (int argc, char *argv[]){
   }
 
   try {
-    std::ifstream previous_settings(settings_path, std::ios::binary);
-    const bool new_settings = !previous_settings || previous_settings.peek() == std::ifstream::traits_type::eof();
-    std::string initial_source;
-    if (new_settings) {
-      errno = 0;
-      std::ifstream legacy("/opt/ndi_monitor/assets/presets.txt");
-      if (!legacy && errno != ENOENT)
-        throw std::runtime_error(std::string("Cannot open legacy presets: ") + std::strerror(errno));
-      std::string source;
-      while (std::getline(legacy, source)) {
-        if (source.empty()) continue;
-        if (!valid_setting_string(source, 1024, false))
-          throw std::runtime_error("Invalid legacy saved source");
-        initial_source = source;
-        break;
-      }
-      app_settings = load_settings(settings_path, initial_source);
-      if (legacy.bad()) throw std::runtime_error("Cannot read legacy presets");
-    }
-    restore_pending = !app_settings.saved_source.empty();
+    initialize_settings();
   } catch (const std::exception& error) {
     fprintf(stderr, "Settings: %s\n", error.what());
     return EXIT_FAILURE;
@@ -570,8 +774,19 @@ int main (int argc, char *argv[]){
   mg_mgr_init(&mgr);
   const bool listening = mg_http_listen(&mgr, "http://0.0.0.0:80", fn, NULL) != nullptr;
   if (!listening) fprintf(stderr, "Cannot listen on port 80\n");
+  bool display_failed = false;
   auto next_restore = std::chrono::steady_clock::now();
   while (listening && !stopping) {
+   try {
+    std::string previous_error = idle_error;
+    if (!p_monitors[0] && !idle_display) idle_display.reset(new idle_output());
+    if (idle_display) idle_display->present();
+    if (idle_error != previous_error) broadcast_settings();
+   } catch (const std::exception& error) {
+    fprintf(stderr, "Cannot display idle output: %s\n", error.what());
+    display_failed = true;
+    break;
+   }
    mg_mgr_poll(&mgr, 10);
    if (restore_pending && std::chrono::steady_clock::now() >= next_restore) {
     restore_saved_source();
@@ -591,10 +806,11 @@ int main (int argc, char *argv[]){
    }
   }
   for (auto* instance : p_monitors) delete instance;
+  idle_display.reset();
   mg_mgr_free(&mgr);
   NDIlib_find_destroy(pNDI_find);
   NDIlib_destroy();
-  return listening ? EXIT_SUCCESS : EXIT_FAILURE;
+  return listening && !display_failed ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 std::string convertToString(char* a){

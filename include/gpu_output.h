@@ -24,6 +24,7 @@ class gpu_output {
                                  SDL_WINDOWPOS_UNDEFINED, mode.w, mode.h,
                                  SDL_WINDOW_FULLSCREEN_DESKTOP);
       if (!window_) fail("Cannot create KMS/DRM display");
+      if (SDL_ShowCursor(SDL_DISABLE) < 0) fail("Cannot hide mouse cursor");
       renderer_ = SDL_CreateRenderer(
           window_, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
       if (!renderer_) fail("Cannot create accelerated KMS/DRM renderer");
@@ -35,6 +36,8 @@ class gpu_output {
             "KMS/DRM renderer must support GPU acceleration and vertical sync");
       }
       std::printf("Using accelerated KMS/DRM renderer: %s\n", info.name);
+      for (Uint32 i = 0; i < info.num_texture_formats; ++i)
+        if (info.texture_formats[i] == SDL_PIXELFORMAT_IYUV) supports_yuv420_ = true;
       if (SDL_GetRendererOutputSize(renderer_, &width_, &height_) != 0 ||
           width_ <= 0 || height_ <= 0) {
         fail("Cannot query KMS/DRM renderer size");
@@ -49,20 +52,29 @@ class gpu_output {
   gpu_output(const gpu_output&) = delete;
   gpu_output& operator=(const gpu_output&) = delete;
 
+  bool supports_yuv420() const { return supports_yuv420_; }
+
   void render(const uint8_t* pixels, int width, int height, int stride,
-              Uint32 format, double aspect_ratio) {
+              Uint32 format, double aspect_ratio,
+              SDL_YUV_CONVERSION_MODE color_mode = SDL_YUV_CONVERSION_AUTOMATIC) {
     const bool uyvy = format == SDL_PIXELFORMAT_UYVY;
-    if (!uyvy && format != SDL_PIXELFORMAT_BGRA32)
+    const bool yuv420 = format == SDL_PIXELFORMAT_IYUV;
+    if (!uyvy && !yuv420 && format != SDL_PIXELFORMAT_BGRA32)
       throw std::runtime_error("Unsupported GPU video format");
+    if (yuv420 && !supports_yuv420_)
+      throw std::runtime_error("GPU renderer does not support planar YUV textures");
     if (!pixels || width <= 0 || height <= 0 ||
         (uyvy && width % 2 != 0) ||
-        int64_t(stride) < int64_t(width) * (uyvy ? 2 : 4)) {
+        int64_t(stride) < int64_t(width) * (yuv420 ? 1 : uyvy ? 2 : 4) ||
+        (yuv420 && (size_t(height) > SIZE_MAX / size_t(stride) ||
+                    int64_t(stride) + 1 > INT32_MAX))) {
       throw std::runtime_error("Invalid NDI video frame");
     }
     if (!std::isfinite(aspect_ratio) || aspect_ratio <= 0)
       aspect_ratio = double(width) / height;
+    yuv_conversion_guard conversion(yuv420, color_mode);
     if (!texture_ || texture_width_ != width || texture_height_ != height ||
-        texture_format_ != format) {
+        texture_format_ != format || (yuv420 && texture_color_mode_ != color_mode)) {
       if (texture_) SDL_DestroyTexture(texture_);
       texture_ = SDL_CreateTexture(renderer_, format,
                                    SDL_TEXTUREACCESS_STREAMING, width, height);
@@ -70,11 +82,23 @@ class gpu_output {
       texture_width_ = width;
       texture_height_ = height;
       texture_format_ = format;
+      texture_color_mode_ = color_mode;
       if (SDL_SetTextureBlendMode(texture_, SDL_BLENDMODE_NONE) != 0)
         fail("Cannot configure GPU video texture");
     }
-    if (SDL_UpdateTexture(texture_, nullptr, pixels, stride) != 0)
-      fail("Cannot upload NDI video frame to GPU");
+    if (yuv420) {
+      const size_t y_size = size_t(stride) * height;
+      const int chroma_stride = (stride + 1) / 2;
+      const size_t chroma_height = (size_t(height) + 1) / 2;
+      if (chroma_height > (SIZE_MAX - y_size) / size_t(chroma_stride) / 2)
+        throw std::runtime_error("GPU video frame is too large");
+      const size_t chroma_size = size_t(chroma_stride) * chroma_height;
+      if (SDL_UpdateYUVTexture(texture_, nullptr, pixels, stride, pixels + y_size,
+                               chroma_stride, pixels + y_size + chroma_size,
+                               chroma_stride) != 0)
+        fail("Cannot upload planar video frame to GPU");
+    } else if (SDL_UpdateTexture(texture_, nullptr, pixels, stride) != 0)
+      fail("Cannot upload video frame to GPU");
     if (SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) != 0 ||
         SDL_RenderClear(renderer_) != 0) {
       fail("Cannot clear GPU display");
@@ -104,6 +128,21 @@ class gpu_output {
   }
 
  private:
+  struct yuv_conversion_guard {
+    bool active;
+    SDL_YUV_CONVERSION_MODE previous;
+    yuv_conversion_guard(bool use_yuv, SDL_YUV_CONVERSION_MODE mode)
+        : active(use_yuv), previous(SDL_YUV_CONVERSION_AUTOMATIC) {
+      if (active) {
+        previous = SDL_GetYUVConversionMode();
+        SDL_SetYUVConversionMode(mode);
+      }
+    }
+    ~yuv_conversion_guard() {
+      if (active) SDL_SetYUVConversionMode(previous);
+    }
+  };
+
   static void fail(const char* message) {
     throw std::runtime_error(std::string(message) + ": " + SDL_GetError());
   }
@@ -120,6 +159,7 @@ class gpu_output {
   }
 
   bool video_initialized_ = false;
+  bool supports_yuv420_ = false;
   SDL_Window* window_ = nullptr;
   SDL_Renderer* renderer_ = nullptr;
   SDL_Texture* texture_ = nullptr;
@@ -128,6 +168,7 @@ class gpu_output {
   int texture_width_ = 0;
   int texture_height_ = 0;
   Uint32 texture_format_ = SDL_PIXELFORMAT_UNKNOWN;
+  SDL_YUV_CONVERSION_MODE texture_color_mode_ = SDL_YUV_CONVERSION_AUTOMATIC;
 };
 
 #endif

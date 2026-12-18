@@ -16,7 +16,22 @@
 struct monitor_settings {
   std::string receiver_id;
   std::string saved_source;
+  std::string idle_mode = "black";
+  std::string idle_file = "";
 };
+
+inline bool valid_idle_settings(const monitor_settings& settings) {
+  if (settings.idle_mode == "black") return settings.idle_file.empty();
+  if (settings.idle_mode != "image" && settings.idle_mode != "video") return false;
+  const std::string prefix = "idle-media-";
+  if (settings.idle_file.size() != prefix.size() + 6 ||
+      settings.idle_file.compare(0, prefix.size(), prefix) != 0) return false;
+  for (size_t i = prefix.size(); i < settings.idle_file.size(); ++i) {
+    const unsigned char c = settings.idle_file[i];
+    if (!std::isalnum(c)) return false;
+  }
+  return true;
+}
 
 inline bool valid_setting_string(const std::string& value, size_t max_length,
                                  bool allow_empty) {
@@ -37,10 +52,12 @@ inline std::string setting_string(const std::string& json, const char* path) {
 
 inline void write_settings(const std::string& path, const monitor_settings& settings) {
   if (!valid_setting_string(settings.receiver_id, 255, false) ||
-      !valid_setting_string(settings.saved_source, 1024, true))
-    throw std::runtime_error("Invalid receiver ID or saved source");
-  char* json = mjson_aprintf("{\"receiver_id\":%Q,\"saved_source\":%Q}\n",
-                             settings.receiver_id.c_str(), settings.saved_source.c_str());
+      !valid_setting_string(settings.saved_source, 1024, true) ||
+      !valid_idle_settings(settings))
+    throw std::runtime_error("Invalid receiver ID, saved source or idle output");
+  char* json = mjson_aprintf("{\"receiver_id\":%Q,\"saved_source\":%Q,\"idle_mode\":%Q,\"idle_file\":%Q}\n",
+                             settings.receiver_id.c_str(), settings.saved_source.c_str(),
+                             settings.idle_mode.c_str(), settings.idle_file.c_str());
   if (!json) throw std::runtime_error("Cannot encode settings");
   std::string encoded(json);
   free(json);
@@ -92,9 +109,16 @@ inline monitor_settings load_settings(const std::string& path, const std::string
     throw std::runtime_error("Invalid settings JSON");
   monitor_settings settings{setting_string(json, "$.receiver_id"),
                             setting_string(json, "$.saved_source")};
+  const int mode_type = mjson_find(json.c_str(), static_cast<int>(json.size()), "$.idle_mode", nullptr, nullptr);
+  const int file_type = mjson_find(json.c_str(), static_cast<int>(json.size()), "$.idle_file", nullptr, nullptr);
+  if (mode_type || file_type) {
+    settings.idle_mode = setting_string(json, "$.idle_mode");
+    settings.idle_file = setting_string(json, "$.idle_file");
+  }
   if (!valid_setting_string(settings.receiver_id, 255, false) ||
-      !valid_setting_string(settings.saved_source, 1024, true))
-    throw std::runtime_error("Invalid receiver ID or saved source in settings");
+      !valid_setting_string(settings.saved_source, 1024, true) ||
+      !valid_idle_settings(settings))
+    throw std::runtime_error("Invalid receiver ID, saved source or idle output in settings");
   return settings;
 }
 

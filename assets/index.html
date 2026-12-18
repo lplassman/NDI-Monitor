@@ -53,6 +53,21 @@
               <div class="saved-source"><span class="saved-icon" aria-hidden="true">&#9655;</span><div><small>SAVED FOR STARTUP</small><strong id="saved-source">None</strong></div></div>
               <button class="button button-secondary" id="clear-saved" type="button">Clear saved source</button>
             </div>
+            <form id="idle-form" class="panel settings-panel">
+              <p class="eyebrow">DISPLAY</p><h2>Idle output</h2>
+              <p class="section-description">Shown whenever no stream is selected, including while waiting for a saved source. Videos loop without audio.</p>
+              <div class="saved-source"><span class="saved-icon" aria-hidden="true">&#9635;</span><div><small>CURRENT IDLE OUTPUT</small><strong id="idle-current">Black</strong></div></div>
+              <button class="button button-secondary" id="idle-black" type="button">Use black</button>
+              <label class="upload-label" for="idle-kind">Upload an image or video</label>
+              <select id="idle-kind" name="mode">
+                <option value="image">Image (PNG, JPEG, WebP)</option>
+                <option value="video">Video (MP4, MOV, WebM, MKV)</option>
+              </select>
+              <label for="idle-file">Media file</label>
+              <input id="idle-file" type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" required>
+              <p class="field-help">Maximum file size: 256 MiB. Uploading replaces the previous idle media.</p>
+              <button class="button button-primary" id="idle-upload" type="submit">Upload and use</button>
+            </form>
           </div>
         </section>
       </main>
@@ -114,13 +129,18 @@
         } else if (message.prefix === "settings") {
           savedSource = message.saved_source;
           byId("saved-source").textContent = savedSource || "None";
+          const idleNames = {black: "Black", image: "Uploaded image", video: "Uploaded video"};
+          byId("idle-current").textContent = idleNames[message.idle_mode] || "Black";
+          byId("idle-black").disabled = message.idle_mode === "black";
           byId("clear-saved").disabled = !savedSource;
           if (document.activeElement !== byId("receiver-id") || pendingSettings === "identity")
             byId("receiver-id").value = message.receiver_id;
           if (pendingSettings) {
-            showNotice(pendingSettings === "identity" ? "Receiver ID saved." : "Startup source updated.");
+            showNotice(pendingSettings === "identity" ? "Receiver ID saved." :
+              pendingSettings === "idle-black" ? "Idle output set to black." : "Startup source updated.");
             pendingSettings = "";
           }
+          if (message.idle_error) showNotice(`Idle output: ${message.idle_error}`, true);
           renderCurrent();
         } else if (message.prefix === "discover_source") {
           renderSources(message.source_list);
@@ -228,6 +248,38 @@
     });
     byId("clear-saved").addEventListener("click", () => {
       if (send({prefix: "clear_saved_source", action: "clear"})) pendingSettings = "source";
+    });
+    byId("idle-black").addEventListener("click", () => {
+      if (send({prefix: "set_idle_black", action: "save"})) pendingSettings = "idle-black";
+    });
+    byId("idle-kind").addEventListener("change", event => {
+      byId("idle-file").value = "";
+      byId("idle-file").accept = event.target.value === "image"
+        ? ".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
+        : ".mp4,.mov,.webm,.mkv,video/mp4,video/quicktime,video/webm";
+    });
+    byId("idle-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const file = byId("idle-file").files[0];
+      if (!file || file.size === 0 || file.size > 256 * 1024 * 1024) {
+        showNotice("Choose a non-empty file no larger than 256 MiB.", true);
+        return;
+      }
+      byId("idle-upload").disabled = true;
+      showNotice("Uploading idle media...");
+      try {
+        const response = await fetch(`/idle-upload?mode=${encodeURIComponent(byId("idle-kind").value)}`, {
+          method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: file
+        });
+        const message = await response.text();
+        if (!response.ok) throw new Error(message || "Upload failed");
+        byId("idle-file").value = "";
+        showNotice("Idle media saved.");
+      } catch (error) {
+        showNotice(`Upload failed: ${error.message}`, true);
+      } finally {
+        byId("idle-upload").disabled = false;
+      }
     });
     window.addEventListener("hashchange", route);
     route();

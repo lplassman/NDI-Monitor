@@ -13,8 +13,9 @@ class gpu_output {
  public:
   gpu_output() { ++gpu_creates; }
   ~gpu_output() { ++gpu_destroys; }
+  bool supports_yuv420() const { return false; }
   void render(const uint8_t* pixels, int width, int height, int stride,
-              Uint32 format, double aspect) {
+              Uint32 format, double aspect, SDL_YUV_CONVERSION_MODE = SDL_YUV_CONVERSION_AUTOMATIC) {
     assert(width == 2 && height == 2 && aspect == 1);
     gpu_format = format;
     gpu_stride = stride;

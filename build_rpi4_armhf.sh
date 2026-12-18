@@ -2,8 +2,8 @@
 
 set -eu
 
-SDL_CFLAGS=$(pkg-config --cflags sdl2)
-SDL_LIBS=$(pkg-config --libs sdl2)
+SDL_CFLAGS=$(pkg-config --cflags sdl2 libavformat libavcodec libavutil libswscale)
+SDL_LIBS=$(pkg-config --libs sdl2 libavformat libavcodec libavutil libswscale)
 
 if [ ! -d "build" ]; then
   mkdir build

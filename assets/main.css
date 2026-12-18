@@ -7,10 +7,10 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 320px; }
-button, input { font: inherit; }
+button, input, select { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: default; opacity: .55; }
-button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid #a8b8ff; outline-offset: 3px; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #a8b8ff; outline-offset: 3px; }
 [hidden] { display: none !important; }
 .app-shell { min-height: 100vh; }
 .topbar { height: 74px; padding: 0 34px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #242c42; background: #101729; }
@@ -72,6 +72,9 @@ h2 { margin-bottom: 0; font-size: 19px; letter-spacing: -.025em; }
 .settings-panel .section-description { margin: 12px 0 24px; }
 label { display: block; margin-bottom: 8px; color: #d3dcef; font-size: 13px; font-weight: 700; }
 input { width: 100%; padding: 12px; color: #f3f5ff; background: #0e1627; border: 1px solid #3b4860; border-radius: 8px; }
+select { width: 100%; padding: 12px; color: #f3f5ff; background: #0e1627; border: 1px solid #3b4860; border-radius: 8px; margin-bottom: 10px; }
+.upload-label { margin-top: 24px; }
+input[type="file"] { font-size: 12px; }
 .field-help { margin: 8px 0 22px; color: #8797b0; font-size: 12px; line-height: 1.5; }
 .saved-source { display: flex; align-items: center; gap: 13px; margin-bottom: 24px; padding: 14px; background: #10192a; border: 1px solid #2c3850; border-radius: 10px; }
 .saved-source small { display: block; margin-bottom: 5px; color: #8c9ab4; font-size: 10px; font-weight: 700; letter-spacing: .08em; }
